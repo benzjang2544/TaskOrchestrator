@@ -29,7 +29,7 @@ Level: R · เขียนเมื่อ 2026-11-28 (เพิ่มส่ว�
 | ติดตั้ง/ถอน | `C:\Orch\logs\setup-*.log`, `uninstall-*.log` | | |
 
 ค่าที่ตั้งไว้ระดับเครื่อง (ไม่ใช่ความลับ): `ORCH_WEB_TEAM`, `ORCH_WEB_AUD` และถ้าใช้ตัวจับภาพ `ORCH_FFMPEG` (path ของ ffmpeg.exe ถ้าไม่ได้อยู่ใน PATH ของ user ของ robot)
-และ `ORCH_VIDEO_DAYS` (จำนวนวันที่เก็บวิดีโอ ค่าเริ่มต้น 7)
+และ `ORCH_VIDEO_DAYS` (จำนวนวันที่เก็บวิดีโอ ค่าเริ่มต้น 7) ส่วน `ORCH_AUDIT_DAYS` คือจำนวนวันที่เก็บ `web_audit` (ค่าเริ่มต้น 365 เว็บอ่านตอนเริ่ม)
 เวอร์ชันของ ffmpeg ที่ติดตั้ง: `<เช่น 9.1 Gyan full build, ติดตั้งเมื่อ ...>` (ตรวจด้วย `ffmpeg -version` ในนามของ user ของ robot)
 ความลับมีตัวเดียวคือ token ของ Tunnel ซึ่งอยู่ใน service ของ `cloudflared` เท่านั้น **ห้ามคัดลอกลงเอกสาร, chat หรือ repo**
 
@@ -85,12 +85,13 @@ Get-Content C:\Orch\logs\screen-ui.log -Tail 5                                 #
 |---|---|---|
 | Administrators ของเครื่อง | ทุกอย่าง รวมถึงแก้ไฟล์ใน `C:\Orch` | Windows |
 | account ใน `setup.bat -AllowUser` และ user ของ engine แบบ logon | เขียน `C:\Orch` ได้ = **เท่ากับ admin ของเครื่อง** | `setup.bat` |
-| คนที่ผ่าน Cloudflare Access | เปิดหน้าเว็บ (viewer: ดูอย่างเดียว) | Access policy ใน Cloudflare |
+| คนที่ผ่าน Cloudflare Access | เปิดหน้าเว็บ (viewer: ดูสถานะและบรรทัดของ Orch ใน log แต่ไม่เห็น output ของงาน หน้าจอสด และวิดีโอ) | Access policy ใน Cloudflare |
 | operator ของเว็บ | สั่งรัน Job ที่เปิด Remote run, ยกเลิกงาน, **ดูหน้าจอสดและวิดีโอ** (อาจมีข้อมูลลูกค้า) | `python orch.py web-user operator EMAIL` |
 | Job ที่สั่งจากเว็บได้ | เฉพาะที่เปิด Remote run | GUI หรือ `orch.py change <job> --remote-run` บนเครื่องเท่านั้น |
 | ไฟล์ใน `C:\Orch\videos`, `C:\Orch\screen` | SYSTEM, Administrators และ user ของ robot เท่านั้น (ผู้ใช้อื่นบนเครื่องเปิดไม่ได้) | `setup.ps1` ตั้งให้ทุกครั้งที่รัน |
 
 ทุกการดูหน้าจอสด (`screen`) และวิดีโอ (`video`) อยู่ใน `python orch.py web-user audit` พร้อมอีเมลและเวลา
+audit เก็บ 1 ปี (`ORCH_AUDIT_DAYS`) เว็บลบแถวที่เก่ากว่านั้นเองทุกชั่วโมง ถ้าต้องเก็บไว้เป็นหลักฐานนานกว่านั้น ให้ export ออกก่อน
 
 ดูรายชื่อปัจจุบัน: `python orch.py web-user list` · ดูว่าใครสั่งอะไรจากเว็บ: `python orch.py web-user audit`
 ถอด operator: `python orch.py web-user remove EMAIL` (มีผลกับ request ถัดไปทันที ไม่ต้องรีสตาร์ท)
@@ -153,4 +154,4 @@ Get-Content C:\Orch\logs\screen-ui.log -Tail 5                                 #
 - [ ] ติดตั้งตัวจับภาพด้วย `setup-ui.bat -Screen` บนเครื่องจริง บันทึกเวอร์ชันของ ffmpeg ในหัวข้อ 2 และไล่ checklist "Phase 2B" ใน README
       (ข้อที่ทำแล้วบนเครื่อง dev: วิดีโอของงานที่ล้มเหลว, ไฟล์ที่ถูก kill ยังเปิดได้, ภาพสดไม่ค้างเมื่อเว็บอ่านถี่ ๆ, CPU ประมาณ 17%)
 - [ ] จำลองความล้มเหลวของตัวจับภาพหนึ่งครั้ง (`Stop-ScheduledTask 'Orch Screen (ui)'` ระหว่างงานรัน) แล้วเห็นว่าไม่มี ffmpeg ค้างและ task กลับมาเองภายใน 5 นาที
-- [ ] เจ้าของระบบตัดสินใจข้อที่ค้างใน `docs/security-check.md` หัวข้อ 8
+- [x] เจ้าของระบบตัดสินใจข้อที่ค้างใน `docs/security-check.md` หัวข้อ 8 (2026-11-28 ทำตามคำแนะนำทั้ง 5 ข้อ)

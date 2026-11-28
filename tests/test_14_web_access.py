@@ -132,6 +132,60 @@ class TestWebAccess(DBTestCase):
         counts = orch.run_status_counts(self.con, "2026-11-28 00:00:00")
         self.assertEqual(counts, {"Dead": 2, "Succeeded": 1, "Failed": 1, "Running": 1, "Pending": 2})
 
+    def test_web_logs_hide_job_output_from_viewers(self):
+        # the job's own output can hold customer data (e.g. sql result rows): operators only, like the videos
+        orch.create_job(self.con, "a", "command", CMD)
+        rid, _ = orch.enqueue(self.con, "a")
+        for level, msg in (("INFO", "run #1 started"), ("OUT", "customer 4411 Somchai"), ("WARN", "finished: Dead (exit code 1)")):
+            orch.add_log(self.con, rid, level, msg)
+        lines, hidden = orch.web_logs(self.con, rid, "operator")
+        self.assertFalse(hidden)
+        self.assertIn("customer 4411 Somchai", [l["message"] for l in lines])
+        lines, hidden = orch.web_logs(self.con, rid, "viewer")
+        self.assertTrue(hidden)
+        self.assertEqual([l["level"] for l in lines], ["INFO", "WARN"])  # Orch's own lines only
+        self.assertNotIn("customer 4411 Somchai", [l["message"] for l in lines])
+        self.assertEqual([l["level"] for l in orch.web_logs(self.con, rid, "viewer", lines[0]["id"])[0]], ["WARN"])
+
+    def test_web_audit_retention(self):
+        for ts in ("2025-01-01 10:00:00", "2026-11-01 10:00:00"):
+            self.con.execute("INSERT INTO web_audit(ts, email, action, target, result) VALUES(?,?,?,?,?)",
+                             (ts, OP, "run", "a", "#1 Pending"))
+        self.assertEqual(orch.prune_web_audit(self.con, 365, now=orch.parse_ts("2026-11-28 12:00:00")), 1)
+        self.assertEqual([a["ts"] for a in orch.list_web_audit(self.con)], ["2026-11-01 10:00:00"])
+        with self.assertRaises(orch.OrchError):
+            orch.prune_web_audit(self.con, 0)
+
+    def test_audit_days_setting(self):
+        self.addCleanup(orch.os.environ.pop, "ORCH_AUDIT_DAYS", None)
+        orch.os.environ.pop("ORCH_AUDIT_DAYS", None)
+        self.assertEqual(orch.audit_days(), 365)
+        orch.os.environ["ORCH_AUDIT_DAYS"] = "730"
+        self.assertEqual(orch.audit_days(), 730)
+        for bad in ("0", "1y", "-5"):
+            orch.os.environ["ORCH_AUDIT_DAYS"] = bad
+            with self.assertRaisesRegex(orch.OrchError, "ORCH_AUDIT_DAYS"):
+                orch.audit_days()
+        # only the web writes web_audit, so the web prunes it: a bad value stops the web, never an engine
+        r = self.cli("web", "--no-auth", "--port", "0", check=False)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("ORCH_AUDIT_DAYS", r.stderr)
+
+    def test_prune_all_prunes_runs_and_audit(self):
+        orch.create_job(self.con, "a", "command", CMD)
+        self.con.execute("INSERT INTO job_run(job_id, job_name, queue, status, finished_at) VALUES(1,'a','default','Succeeded',"
+                         "'2000-01-01 00:00:00')")
+        self.con.execute("INSERT INTO web_audit(ts, email, action, target, result) VALUES('2000-01-01 00:00:00',?,?,?,?)",
+                         (OP, "run", "a", "#1"))
+        self.assertEqual(orch.prune_all(self.con, 30, 365), (1, 1))
+        r = self.cli("prune", "--days", "30")
+        self.assertIn("web audit", r.stdout)
+        # the web's hourly housekeeping does the same for the audit
+        import orch_web
+        self.con.execute("INSERT INTO web_audit(ts, email, action, target, result) VALUES('2000-01-01 00:00:00',?,?,?,?)",
+                         (OP, "run", "a", "#1"))
+        self.assertEqual(orch_web.prune_audit_once(365), 1)
+
     def test_local_cancel_unchanged(self):
         orch.create_job(self.con, "a", "command", CMD)
         rid, _ = orch.enqueue(self.con, "a")

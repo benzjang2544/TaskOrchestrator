@@ -283,6 +283,16 @@ class TestWebAccessMode(DBTestCase):
         self.assertEqual([a[2] for a in self.audit()], ["#1 Pending", "#2 Pending"])
         self.assertEqual([a["target"] for a in reversed(orch.list_web_audit(self.con))], ["backup db", "รายงาน ประจำวัน"])
 
+    def test_job_output_only_for_operators(self):
+        rid, _ = orch.web_enqueue(self.con, "a", OP)
+        orch.add_log(self.con, rid, "OUT", "row 1: customer 4411")
+        status, d = self.req(f"/api/runs/{rid}/logs", token=make_jwt(email=OP))
+        self.assertEqual((status, d["output_hidden"]), (200, False))
+        self.assertIn("row 1: customer 4411", [l["message"] for l in d["lines"]])
+        status, d = self.req(f"/api/runs/{rid}/logs", token=make_jwt(email=VIEW))
+        self.assertEqual((status, d["output_hidden"]), (200, True))
+        self.assertEqual([l["message"] for l in d["lines"]], ["queued from web"])
+
     def test_viewer_is_refused_and_audited(self):
         rid, _ = orch.web_enqueue(self.con, "a", OP)
         for path in ("/api/jobs/a/run", f"/api/runs/{rid}/cancel"):

@@ -480,6 +480,13 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
   - `/api/state` มี `today` = `run_status_counts(since=เที่ยงคืนของเครื่อง)` (run ที่จบตั้งแต่เที่ยงคืนตามสถานะ + ทุก run ที่ Running/Pending) สำหรับตัวเลขในหน้าภาพรวม
   - หน้าจอสด: ขอภาพทุก 2 วินาทีด้วย `fetch` แสดงผ่าน blob URL มีปุ่มหยุดดู/ดูต่อ และหยุดขอเมื่อแท็บถูกซ่อน เปลี่ยนแท็บ หรือปิดแผง เครื่องจึงหยุดจับภาพภายใน 30 วินาที
   - วิดีโอ: `<video controls preload="none">` จึงโหลด (และบันทึก audit `video`) เมื่อกดเล่นเท่านั้น
+- **log ตามบทบาท (ตัดสินใจ 2026-11-28, security-check §8):** `/api/runs/<id>/logs` เรียก `orch.web_logs(con, run_id, role, after)`
+  operator ได้ทุกบรรทัด ส่วน viewer และ `--no-auth` ไม่ได้บรรทัด `OUT` (output ของงาน ซึ่งอาจมีข้อมูลลูกค้า) SQL เป็นตัวกรอง (`get_logs(..., output=False)`)
+  และ response มี `output_hidden` ให้หน้าเว็บแสดงข้อความว่าซ่อนอะไรไว้ CLI และ GUI บนเครื่องยังแสดงครบ
+- **ระยะเวลาเก็บ `web_audit`:** `orch.audit_days()` อ่าน `ORCH_AUDIT_DAYS` (จำนวนเต็ม ≥ 1, ค่าเริ่มต้น `AUDIT_DAYS_DEFAULT` = 365)
+  `serve()` ตรวจค่านี้ก่อนเริ่ม (ผิด = exit 2) แล้วเปิด thread `audit-pruner` ที่เรียก `orch.prune_web_audit` ตอนเริ่มและทุก `AUDIT_PRUNE_EVERY` = 1 ชั่วโมง
+  เป็นงานของเว็บไม่ใช่ engine เพราะมีแค่เว็บที่เขียน `web_audit` ค่าที่ผิดจึงหยุดแค่เว็บ ไม่ทำให้คิวหยุดรันงาน
+  `orch.py prune` เรียก `prune_all` ซึ่งลบทั้ง run เก่าและ audit เก่า
   - กติกาเดิมทั้งหมด: ไม่มี inline script/style (CSP `default-src 'self'`), ไม่ใช้ `innerHTML` (ไอคอนสร้างด้วย `createElementNS`, ข้อมูลทุกค่าใส่เป็นข้อความ),
     ไม่มีฟอนต์หรือไฟล์จากที่อื่น ส่วน `fill()` กรอง null และ array แบบเดียวกับ `h()` เพราะ `replaceChildren` จะแสดงเป็นข้อความ "null"
 - log: `logs/web.log` ข้าง DB บรรทัดละ IP, method, path (ไม่มี query string), status, อีเมล ไม่บันทึก header หรือ cookie
@@ -598,6 +605,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `VIDEO_EXPIRE_EVERY` | 3600 s | ความถี่ของการลบวิดีโอตามอายุ |
 | `LIVE_WATCH_SEC` | 30 s | คำขอภาพสดแต่ละครั้งเปิดภาพสดไว้นานเท่านี้ |
 | `DENIED_AUDIT_EVERY` | 60 s | การปฏิเสธแบบเดียวกัน (อีเมล + เป้าหมาย + ข้อความ) บันทึกใน `web_audit` ได้ไม่เกินหนึ่งแถวต่อช่วงนี้ |
+| `AUDIT_DAYS_DEFAULT` / `AUDIT_PRUNE_EVERY` (เว็บ) | 365 วัน / 3600 s | อายุของแถวใน `web_audit` ถ้าไม่ได้ตั้ง `ORCH_AUDIT_DAYS` / ความถี่ที่เว็บลบแถวเก่า |
 | `LIVE_RETRY_SEC` | 30 s | เวลารอก่อนเปิด ffmpeg ของภาพสดใหม่ หลังจากมันจบเอง |
 | `LIVE_FPS` / `LIVE_WIDTH` | 0.5 / 1280 px | ภาพสดอัปเดตทุก 2 วินาที / ความกว้างของภาพ |
 | `ENGINE_RELAUNCH_MIN` | 5 นาที | ช่วงของ trigger ที่ทำซ้ำใน install-startup |
@@ -606,7 +614,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | Exit code | ความหมาย |
 |---|---|
 | 0 | สำเร็จ |
-| 2 | input ผิด หรือหา job/run ไม่เจอ (`OrchError` และ error ของ argparse) รวมถึง `stop-engine` ที่ไม่มี engine รันอยู่ หรือ engine ไม่หยุดภายใน `--wait` และ `screen` ที่หา ffmpeg ไม่เจอ รันใน session 0 หรือ `ORCH_VIDEO_DAYS` ไม่ถูกต้อง |
+| 2 | input ผิด หรือหา job/run ไม่เจอ (`OrchError` และ error ของ argparse) รวมถึง `stop-engine` ที่ไม่มี engine รันอยู่ หรือ engine ไม่หยุดภายใน `--wait` และ `screen` ที่หา ffmpeg ไม่เจอ รันใน session 0 หรือ `ORCH_VIDEO_DAYS` ไม่ถูกต้อง และ `web` / `prune` ที่ `ORCH_AUDIT_DAYS` ไม่ถูกต้อง |
 | 3 | `engine` / `screen`: มี engine หรือ helper ของคิวนี้รันอยู่แล้ว |
 | 4 | `engine` / `screen`: lock หรือแถวของ helper ถูกตัวอื่นยึดไประหว่างทำงาน |
 

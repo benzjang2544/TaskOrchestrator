@@ -814,9 +814,11 @@ def list_runs(con, queue: str | None = None, status: str | None = None, job: str
     return [dict(r) for r in con.execute(sql, (*args, limit))]
 
 
-def get_logs(con, run_id: int, after_id: int = 0) -> list[dict]:
+def get_logs(con, run_id: int, after_id: int = 0, output: bool = True) -> list[dict]:
+    """Log lines of a run after `after_id`; `output=False` leaves out the job's own output (level OUT)."""
     return [dict(r) for r in con.execute(
-        "SELECT id, ts, level, message FROM run_log WHERE run_id=? AND id>? ORDER BY id", (run_id, after_id))]
+        "SELECT id, ts, level, message FROM run_log WHERE run_id=? AND id>?" + ("" if output else " AND level<>'OUT'")
+        + " ORDER BY id", (run_id, after_id))]
 
 
 # ---------------------------------------------------------------------------
@@ -888,6 +890,37 @@ def _require_operator(con, email: str, target, what: str) -> None:
         with tx(con):
             _audit_denied(con, email, target, f"{what}: {reason}")
     raise PermissionDenied(reason)
+
+
+def web_logs(con, run_id: int, role: str, after_id: int = 0) -> tuple[list[dict], bool]:
+    """Log lines a web user may read, and whether the job's output was left out. An operator reads everything;
+    anyone else (viewer, --no-auth) reads Orch's own lines but not the job's output, which can hold customer data
+    such as sql result rows (owner decision 2026-11-28, like the videos and the live view)."""
+    show = role == "operator"
+    return get_logs(con, run_id, after_id, output=show), not show
+
+
+AUDIT_DAYS_DEFAULT = 365
+
+
+def audit_days() -> int:
+    """How long web_audit rows are kept: ORCH_AUDIT_DAYS (whole days >= 1), default AUDIT_DAYS_DEFAULT."""
+    raw = os.environ.get("ORCH_AUDIT_DAYS", "").strip()
+    if not raw:
+        return AUDIT_DAYS_DEFAULT
+    if not raw.isdigit() or int(raw) < 1:
+        raise OrchError(f"ORCH_AUDIT_DAYS must be a whole number of days >= 1, got {raw!r}")
+    return int(raw)
+
+
+def prune_web_audit(con, days: int, now: dt.datetime | None = None) -> int:
+    """Delete web_audit rows older than `days` (they hold e-mail addresses: owner decision 2026-11-28 keeps
+    them a year by default). Returns rows deleted."""
+    if days < 1:
+        raise OrchError("web audit retention must be at least 1 day")
+    cutoff = fmt_ts((now or now_dt()) - dt.timedelta(days=days))
+    with tx(con):
+        return con.execute("DELETE FROM web_audit WHERE ts < ?", (cutoff,)).rowcount
 
 
 def run_status_counts(con, since: str) -> dict[str, int]:
@@ -1390,6 +1423,11 @@ def fire_startup(con, queue: str) -> list[int]:
             ids.append(_enqueue(con, r, "startup")[0])
             con.execute("UPDATE schedule SET last_fire_at=? WHERE id=?", (now_str(), r["sid"]))
     return ids
+
+
+def prune_all(con, run_days: int, audit_keep_days: int) -> tuple[int, int]:
+    """`prune` CLI verb: old finished runs and old web audit rows. Returns (runs, audit rows) deleted."""
+    return prune(con, run_days), prune_web_audit(con, audit_keep_days)
 
 
 def prune(con, days: int = PRUNE_DEFAULT_DAYS) -> int:
@@ -2673,7 +2711,10 @@ def cmd_stop_engine(args) -> int:
 
 
 def cmd_prune(args) -> int:
-    print(f"pruned {prune(connect(), args.days)} run(s) older than {args.days} day(s)")
+    keep = audit_days()
+    runs, audits = prune_all(connect(), args.days, keep)
+    print(f"pruned {runs} run(s) older than {args.days} day(s)")
+    print(f"pruned {audits} web audit row(s) older than {keep} day(s) (ORCH_AUDIT_DAYS)")
     return 0
 
 

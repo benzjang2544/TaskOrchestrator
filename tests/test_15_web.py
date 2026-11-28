@@ -86,6 +86,11 @@ class TestWebLocal(DBTestCase):
         self.assertEqual(d["run"]["id"], rid)
         self.assertIn("queued from web", [l["message"] for l in d["lines"]])
         self.assertNotIn("op@example.com", json.dumps(d))  # the operator's email is in web_audit only
+        # --no-auth = everyone a viewer: Orch's own lines yes, the job's output (may hold customer data) no
+        orch.add_log(self.con, rid, "OUT", "row 1: customer 4411")
+        status, d2 = self.get_json(f"/api/runs/{rid}/logs")
+        self.assertTrue(d2["output_hidden"])
+        self.assertNotIn("OUT", [l["level"] for l in d2["lines"]])
         last = d["lines"][-1]["id"]
         self.assertEqual(self.get_json(f"/api/runs/{rid}/logs?after={last}")[1]["lines"], [])
 

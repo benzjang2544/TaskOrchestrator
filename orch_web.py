@@ -268,13 +268,13 @@ class FileBody:
         self.f, self.first, self.last = f, first, last
 
 
-def run_logs(con, run_id: int, after: int) -> dict:
+def run_logs(con, run_id: int, after: int, role: str) -> dict:
     try:
         run = orch.get_run(con, run_id)
     except orch.OrchError as e:
         raise HttpError(404, str(e))
-    lines = orch.get_logs(con, run_id, after)
-    return {"run": run, "lines": lines[:MAX_LOG_LINES], "more": len(lines) > MAX_LOG_LINES}
+    lines, hidden = orch.web_logs(con, run_id, role, after)  # orch.py decides what a role may read
+    return {"run": run, "lines": lines[:MAX_LOG_LINES], "more": len(lines) > MAX_LOG_LINES, "output_hidden": hidden}
 
 
 # --- HTTP ---------------------------------------------------------------------------------------
@@ -403,7 +403,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise HttpError(400, "after must be a log id (a number)")
             con = orch.connect()
             try:
-                return 200, None, run_logs(con, int(m.group(1)), int(after))
+                return 200, None, run_logs(con, int(m.group(1)), int(after), role)
             finally:
                 con.close()
         m = SCREEN_PATH.fullmatch(url.path)
@@ -506,10 +506,35 @@ def make_server(bind: str, port: int, auth=None) -> ThreadingHTTPServer:
     return srv
 
 
+AUDIT_PRUNE_EVERY = 3600.0
+
+
+def prune_audit_once(keep_days: int) -> int:
+    """Delete web_audit rows older than `keep_days` (own connection). Returns rows deleted."""
+    con = orch.connect()
+    try:
+        return orch.prune_web_audit(con, keep_days)
+    finally:
+        con.close()
+
+
+def _audit_pruner(keep_days: int, stop: threading.Event) -> None:
+    # Only the web writes web_audit, so the web keeps it to ORCH_AUDIT_DAYS; the engines stay untouched.
+    while not stop.is_set():
+        try:
+            n = prune_audit_once(keep_days)
+            if n:
+                orch.log.info("web: pruned %d web audit row(s) older than %d day(s)", n, keep_days)
+        except Exception:
+            orch.log.exception("web: pruning web_audit failed (retried in an hour)")
+        stop.wait(AUDIT_PRUNE_EVERY)
+
+
 def serve(bind: str, port: int, no_auth: bool = False) -> int:
     # Refuse to start without Access settings: a forgotten setting behind a Tunnel would open the
     # web to everyone, while --no-auth stays view-only even if exposed by mistake.
     auth = LocalAuth() if no_auth else access_auth_from_env()
+    keep_days = orch.audit_days()  # a bad ORCH_AUDIT_DAYS stops the web (exit 2), never an engine
     log_path = orch.setup_file_logging("web")
     orch.connect().close()  # create/migrate the DB before the first request
     try:
@@ -519,13 +544,16 @@ def serve(bind: str, port: int, no_auth: bool = False) -> int:
     host, port = srv.server_address[:2]
     if bind not in ("127.0.0.1", "localhost", "::1"):
         orch.log.warning("web listens on %s: other machines can reach it, not only this one", bind)
-    orch.log.info("web on http://%s:%s/ (mode %s%s), log %s", host, port, auth.mode,
-                  ": view only, no login" if no_auth else f", team {auth.verifier.team}", log_path)
+    orch.log.info("web on http://%s:%s/ (mode %s%s), log %s, web audit kept %d days", host, port, auth.mode,
+                  ": view only, no login" if no_auth else f", team {auth.verifier.team}", log_path, keep_days)
+    stop = threading.Event()
+    threading.Thread(target=_audit_pruner, args=(keep_days, stop), name="audit-pruner", daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop.set()
         srv.server_close()
     orch.log.info("web stopped")
     return 0
@@ -1095,7 +1123,9 @@ function setTab(k) { S.tab = k; S.livePaused = false; stopLive(); updateDrawer(t
 function buildPanel() {
   const r = S.selRun;
   let panel;
-  if (S.tab === "log") panel = h("div", { class: "log", id: "log", role: "log", "aria-label": "log ของ run" });
+  if (S.tab === "log") panel = h("div", { class: "stack" },
+    h("p", { class: "note", id: "log-note", hidden: true }, "ซ่อน output ของงาน (สิ่งที่งานพิมพ์ออกมา อาจมีข้อมูลลูกค้า) ดูได้เฉพาะ operator · บรรทัดของ Orch เช่นเริ่ม จบ และสาเหตุยังแสดงครบ"),
+    h("div", { class: "log", id: "log", role: "log", "aria-label": "log ของ run" }));
   else if (S.tab === "screen") panel = h("div", {},
     h("div", { class: "screen", id: "live-box" }, h("div", { class: "waiting", id: "live-wait" }, "กำลังขอภาพ...")),
     h("div", { class: "screen-bar" }, h("span", { class: "live-dot", id: "live-dot" }), h("span", { id: "live-status" }), h("span", { class: "spacer" }),
@@ -1123,6 +1153,7 @@ async function pollLog() {
     if (S.sel !== id || $("log") !== box) return;
     S.selRun = Object.assign({}, S.selRun, d.run);
     const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
+    if ($("log-note")) $("log-note").hidden = !d.output_hidden;
     if (d.lines.length && !S.logLines) fill(box);  // drop the "no log yet" note
     for (const l of d.lines) {
       box.append(h("div", {}, h("span", { class: "t" }, showTs(l.ts) + " "), h("span", { class: l.level }, l.level.padEnd(4) + " "), l.message));
