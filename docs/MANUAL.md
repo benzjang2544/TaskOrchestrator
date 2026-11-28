@@ -26,6 +26,16 @@
 
 ## 1. ติดตั้ง
 
+> **ก่อนติดตั้ง: ตรวจโปรแกรมป้องกันไวรัส/ความปลอดภัย**
+> โปรแกรมที่ sandbox โปรแกรมที่ไม่รู้จัก (เช่น Comodo Auto-Containment) จะทำให้ Orch ทำงานผิดแบบเงียบ ๆ:
+> engine กับ GUI เห็นข้อมูลใน `orch.db` ไม่ตรงกัน, ยกเลิกงานหรือ timeout แล้ว `taskkill` ค้าง, Python ใช้ network ไม่ได้
+> (`WSAStartup failed: error code 10107`) และ PowerShell ค้าง
+> 1. ใน cmd แบบ Administrator สั่ง `fltmc` แล้วดูว่ามี filter ของ security software ตัวไหนบ้าง (เช่น `cesguard` = Comodo, `FortiShield` = FortiClient)
+> 2. ถ้ามี ให้ IT ตั้ง exclusion ใน policy ให้ `python.exe` และ `pythonw.exe` ที่ Orch ใช้ (Comodo: เอา `python.exe` ออกจาก
+>    Embedded Code Detection และเพิ่มกฎ Auto-Containment แบบ **Ignore** ไว้บนสุด แล้วสั่ง Reset Containment)
+>    เครื่องที่ policy มาจาก Endpoint Manager แก้ในเครื่องเองไม่ได้ผล
+> 3. ถ้าโฟลเดอร์ `C:\VTRoot` มีไฟล์ `orch.db*` แปลว่ามีโปรแกรม Orch ถูก sandbox อยู่
+
 ### 1.1 ติดตั้งด้วย setup.bat (แนะนำ)
 
 1. แตกไฟล์ zip ของ Orch ไว้ที่ไหนก็ได้ (เช่น Downloads)
