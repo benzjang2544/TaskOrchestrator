@@ -383,6 +383,10 @@ class JobDialog:
         r += 1
         self.enabled_var = tk.BooleanVar(value=bool(d["enabled"]))
         row(r, "Enabled", ttk.Checkbutton(form, variable=self.enabled_var))
+        r += 1
+        self.remote_var = tk.BooleanVar(value=bool(d["remote_run"]))
+        row(r, "Remote run", ttk.Checkbutton(form, variable=self.remote_var,
+                                             text="web operators may run this job"))
 
         r += 1
         ttk.Label(form, text="Params (JSON)").grid(row=r, column=0, sticky="nw", pady=2)
@@ -439,7 +443,7 @@ class JobDialog:
             return False
         fields.update(queue=v["queue"], dedup_policy=v["dedup_policy"], missed_policy=v["missed_policy"],
                       after_job=v["after_job"], after_on=v["after_on"], description=v["description"],
-                      enabled=1 if self.enabled_var.get() else 0)
+                      enabled=1 if self.enabled_var.get() else 0, remote_run=1 if self.remote_var.get() else 0)
         lines = [ln.strip() for ln in self.sched_text.get("1.0", "end").splitlines() if ln.strip()]
         if self.job:
             schedules = None if lines == self._orig_sched else lines  # untouched -> keep next_run_at

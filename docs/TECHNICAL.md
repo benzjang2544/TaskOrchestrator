@@ -103,13 +103,15 @@ Orch เป็นตัวตั้งเวลารันงานแทน Wi
 
 ## 4. Data model
 
-schema อยู่ในตัวแปร `SCHEMA` และถูกสร้างอัตโนมัติเมื่อ `connect()` พบว่า `PRAGMA user_version` น้อยกว่า `SCHEMA_VERSION` (ปัจจุบันคือ 2)
+schema อยู่ในตัวแปร `SCHEMA` และถูกสร้างอัตโนมัติเมื่อ `connect()` พบว่า `PRAGMA user_version` น้อยกว่า `SCHEMA_VERSION` (ปัจจุบันคือ 3)
 
 `init_db` ทำงานใน transaction เดียว: สร้างตารางที่ยังไม่มี (`IF NOT EXISTS`) แล้ว migrate ทีละขั้นแบบตรวจก่อนทำ จึงเรียกซ้ำได้
 และปลอดภัยถ้าหลายโปรเซสเปิด DB เก่าพร้อมกัน
 - v1 → v2: `ALTER TABLE engine_lock ADD COLUMN stop_requested` (ตรวจด้วย `PRAGMA table_info` ก่อน)
+- v2 → v3 (Phase 2): `ALTER TABLE job_def ADD COLUMN remote_run` และสร้างตาราง `web_user`, `web_audit`
 
 engine รุ่นเก่า (v1) ยังใช้ DB v2 ได้ เพราะ `acquire_lock` ระบุชื่อคอลัมน์ และคอลัมน์ใหม่มีค่าเริ่มต้นเป็น 0
+ในทำนองเดียวกัน `orch.py` รุ่นก่อน Phase 2 ยังเปิด DB v3 ได้ (มอง `remote_run` และตารางใหม่ข้ามไป) จึงย้อนโค้ดกลับได้โดยไม่ต้อง restore DB
 
 ### `job_def` — นิยามงาน
 
@@ -131,6 +133,7 @@ engine รุ่นเก่า (v1) ยังใช้ DB v2 ได้ เพ�
 | `after_on` | `success` | `success` / `failure` / `always` |
 | `enabled` | 1 | 0 = ปิด |
 | `description`, `created_at` | | คำอธิบาย และเวลาสร้าง |
+| `remote_run` | 0 | 1 = operator สั่งรันงานนี้จากเว็บได้ (schema v3) เปิดได้จาก GUI/CLI บนเครื่องเท่านั้น |
 
 ### `schedule` — ตารางเวลา (หลายแถวต่อ job, `ON DELETE CASCADE`)
 `kind` (`cron`/`every`/`at`/`startup`), `expr`, `next_run_at`, `last_fire_at`, `enabled`
@@ -141,7 +144,7 @@ engine รุ่นเก่า (v1) ยังใช้ DB v2 ได้ เพ�
 |---|---|
 | `job_id`, `job_name`, `queue`, `priority` | สำเนาข้อมูลจาก `job_def` ณ เวลาที่เข้าคิว |
 | `status` | ดู[หัวข้อ 5](#5-วงจรชีวิตของ-run) |
-| `trigger` | `manual`, `cron`, `every`, `at`, `startup`, `retry`, `after:<JOB>#<RUN_ID>` |
+| `trigger` | `manual`, `web`, `cron`, `every`, `at`, `startup`, `retry`, `after:<JOB>#<RUN_ID>` (`manual`, `web`, `retry` ข้าม dedup) |
 | `attempt`, `retry_of` | ครั้งที่ของการลอง และ run ก่อนหน้าที่ retry มา |
 | `scheduled_at` | เวลาที่ควรรัน (retry ใช้ค่าเดิมของรอบแรก) |
 | `not_before` | ห้ามหยิบก่อนเวลานี้ (ใช้กับ retry) |
@@ -156,6 +159,9 @@ index: `(queue, status, priority, scheduled_at, id)` สำหรับการ
 - `queue_state(name, paused)` เก็บสถานะ pause ของแต่ละคิว
 - `engine_lock(queue, host, pid, heartbeat, stop_requested)` เก็บ engine ที่ถือคิวอยู่ ส่วน `stop_requested=1` คือมีคำขอให้ engine ตัวนั้นหยุด
   (`acquire_lock` ใช้ `INSERT OR REPLACE` engine ตัวใหม่จึงเริ่มด้วย 0 เสมอ)
+- `web_user(email, role)` บทบาทของผู้ใช้เว็บ (`operator` / `viewer`) อีเมลเก็บเป็นตัวพิมพ์เล็ก อีเมลที่ไม่มีในตารางนับเป็น `viewer`
+- `web_audit(id, ts, email, action, target, result)` บันทึกทุกคำสั่งจากเว็บ `action` เป็น `run` / `cancel` / `denied`
+  (คำสั่งที่ถูกปฏิเสธก็บันทึกด้วย) `prune` ไม่ลบตารางนี้
 
 เวลาทั้งหมดเก็บเป็นข้อความ `YYYY-MM-DD HH:MM:SS` ตามเวลาท้องถิ่นแบบไม่มี timezone จึงเปรียบเทียบใน SQL แบบ string ได้โดยตรง
 
@@ -199,6 +205,12 @@ index: `(queue, status, priority, scheduled_at, id)` สำหรับการ
 
 ### Cancel (`cancel_run`)
 `Pending` → `Cancelled` ทันที; `Running` → ตั้ง `cancel_requested=1` แล้ว monitor loop ของ engine จะเห็นภายใน 2 วินาทีและ kill process tree
+
+### สั่งงานจากเว็บ (`web_enqueue`, `web_cancel`)
+ทั้งสองตัวตรวจกฎและเขียน `web_audit` ใน transaction เดียวกัน คำสั่งที่ถูกปฏิเสธจะบันทึก `denied` แล้ว raise `OrchError`
+- `web_enqueue(con, name, email)`: ต้องเป็น `operator` และงานต้อง `remote_run=1` และ `enabled=1` จากนั้นเข้าคิวด้วย trigger `web` (ข้าม dedup)
+- `web_cancel(con, run_id, email)`: ต้องเป็น `operator` ยกเลิกได้ทุกงานโดยไม่ดู `remote_run` เพราะการยกเลิกไม่ได้สั่งรันอะไรใหม่
+  โดย `error` ของ run จะเป็น `cancelled by <email>`
 
 ## 7. Engine
 
@@ -477,6 +489,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `test_11_install` | สคริปต์ install-startup, `--db`, ไฟล์ .bat, ภาษาไทยผ่าน cmd/PowerShell/Python, engine ผ่าน pythonw, setup/uninstall.ps1 (BOM, parse, ปฏิเสธเมื่อไม่ใช่ Administrator) |
 | `test_12_stress` | lock contention (เฉพาะเมื่อตั้ง `ORCH_STRESS=1`) |
 | `test_13_backup` | `tools/backup_db.py`: ไฟล์ที่ได้ครบ, หา DB จาก `ORCH_DB`, เก็บ N ไฟล์ล่าสุด |
+| `test_14_web_access` | Phase 2: migrate v2 → v3, `remote_run`, บทบาทเว็บ, กฎของ `web_enqueue`/`web_cancel` และ audit, CLI `web-user` |
 
 ## 18. ส่วนที่เพิ่มหรือตีความจาก SPEC
 

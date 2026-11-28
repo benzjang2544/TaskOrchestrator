@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 
-SCHEMA_VERSION = 2  # 2: engine_lock.stop_requested
+SCHEMA_VERSION = 3  # 2: engine_lock.stop_requested; 3: job_def.remote_run, web_user, web_audit
 TS_FMT = "%Y-%m-%d %H:%M:%S"
 ORCH_FILE = os.path.abspath(__file__)
 
@@ -250,7 +250,8 @@ CREATE TABLE IF NOT EXISTS job_def (
     after_on        TEXT NOT NULL DEFAULT 'success',
     enabled         INTEGER NOT NULL DEFAULT 1,
     description     TEXT,
-    created_at      TEXT
+    created_at      TEXT,
+    remote_run      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS schedule (
@@ -308,6 +309,20 @@ CREATE TABLE IF NOT EXISTS engine_lock (
     pid       INTEGER NOT NULL,
     heartbeat TEXT NOT NULL,
     stop_requested INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS web_user (
+    email TEXT PRIMARY KEY COLLATE NOCASE,
+    role  TEXT NOT NULL CHECK (role IN ('operator', 'viewer'))
+);
+
+CREATE TABLE IF NOT EXISTS web_audit (
+    id     INTEGER PRIMARY KEY,
+    ts     TEXT NOT NULL,
+    email  TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL,
+    result TEXT NOT NULL
 );
 """
 
@@ -376,6 +391,8 @@ def init_db(con: sqlite3.Connection) -> None:
                 con.execute(stmt)
         if "stop_requested" not in [r["name"] for r in con.execute("PRAGMA table_info(engine_lock)")]:  # v1 -> v2
             con.execute("ALTER TABLE engine_lock ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0")
+        if "remote_run" not in [r["name"] for r in con.execute("PRAGMA table_info(job_def)")]:  # v2 -> v3
+            con.execute("ALTER TABLE job_def ADD COLUMN remote_run INTEGER NOT NULL DEFAULT 0")
         con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -392,7 +409,7 @@ JOB_DEFAULTS = {
     "queue": "default", "priority": 5, "timeout_sec": 3600, "max_retry": 0,
     "retry_delay_sec": 60, "retry_backoff": 2.0, "dedup_policy": "skip",
     "missed_policy": "run_once", "after_job": None, "after_on": "success",
-    "enabled": 1, "description": None,
+    "enabled": 1, "description": None, "remote_run": 0,
 }
 
 PARAM_TEMPLATES = {
@@ -564,6 +581,7 @@ def create_job(con, name: str, job_type: str, params: dict, schedules=(), **fiel
     f["after_job"] = f["after_job"] or None
     f["description"] = f["description"] or None
     f["enabled"] = 1 if f["enabled"] else 0
+    f["remote_run"] = 1 if f["remote_run"] else 0
     _validate_fields(f)
     params = validate_params(job_type, params)
     now = now_dt()
@@ -599,6 +617,7 @@ def update_job(con, name: str, *, job_type: str | None = None, params: dict | No
             if key in fields and fields[key] == "":
                 f[key] = None
         f["enabled"] = 1 if f["enabled"] else 0
+        f["remote_run"] = 1 if f["remote_run"] else 0
         _validate_fields(f)
         new_type = job_type or row["job_type"]
         new_params = validate_params(new_type, params if params is not None else json.loads(row["params"]))
@@ -654,7 +673,7 @@ def delete_job(con, name: str) -> None:
 
 RUN_STATUSES = ("Pending", "Running", "Succeeded", "Failed", "Dead", "Cancelled", "Skipped")
 FINAL_STATUSES = ("Succeeded", "Failed", "Dead", "Cancelled", "Skipped")
-DEDUP_BYPASS_TRIGGERS = ("manual", "retry")
+DEDUP_BYPASS_TRIGGERS = ("manual", "retry", "web")
 
 
 def add_log(con, run_id: int, level: str, message: str) -> None:
@@ -735,18 +754,25 @@ def claim_next(con, queue: str):
 def cancel_run(con, run_id: int) -> str:
     """Pending -> Cancelled now; Running -> cancel_requested=1 (engine kills it). Returns resulting state."""
     with tx(con):
-        row = con.execute("SELECT status FROM job_run WHERE id=?", (run_id,)).fetchone()
-        if row is None:
-            raise OrchError(f"run #{run_id} not found")
-        if row["status"] == "Pending":
-            con.execute("UPDATE job_run SET status='Cancelled', finished_at=?, error='cancelled by user' WHERE id=?",
-                        (now_str(), run_id))
-            add_log(con, run_id, "WARN", "cancelled while pending")
-            return "Cancelled"
-        if row["status"] == "Running":
-            con.execute("UPDATE job_run SET cancel_requested=1 WHERE id=?", (run_id,))
-            return "cancel requested"
-        raise OrchError(f"run #{run_id} already finished ({row['status']})")
+        return _cancel_run(con, run_id)
+
+
+def _cancel_run(con, run_id: int, by: str = "user") -> str:
+    """cancel_run body. Caller holds the transaction."""
+    row = con.execute("SELECT status FROM job_run WHERE id=?", (run_id,)).fetchone()
+    if row is None:
+        raise OrchError(f"run #{run_id} not found")
+    if row["status"] == "Pending":
+        con.execute("UPDATE job_run SET status='Cancelled', finished_at=?, error=? WHERE id=?",
+                    (now_str(), f"cancelled by {by}", run_id))
+        add_log(con, run_id, "WARN", "cancelled while pending" + ("" if by == "user" else f" (by {by})"))
+        return "Cancelled"
+    if row["status"] == "Running":
+        con.execute("UPDATE job_run SET cancel_requested=1 WHERE id=?", (run_id,))
+        if by != "user":
+            add_log(con, run_id, "WARN", f"cancel requested by {by}")
+        return "cancel requested"
+    raise OrchError(f"run #{run_id} already finished ({row['status']})")
 
 
 def get_run(con, run_id: int) -> dict:
@@ -770,6 +796,96 @@ def list_runs(con, queue: str | None = None, status: str | None = None, job: str
 def get_logs(con, run_id: int, after_id: int = 0) -> list[dict]:
     return [dict(r) for r in con.execute(
         "SELECT id, ts, level, message FROM run_log WHERE run_id=? AND id>? ORDER BY id", (run_id, after_id))]
+
+
+# ---------------------------------------------------------------------------
+# Web access: roles, remote run/cancel with audit (Phase 2; orch_web.py only calls these)
+# ---------------------------------------------------------------------------
+
+WEB_ROLES = ("operator", "viewer")
+
+
+def _web_email(email: str) -> str:
+    email = (email or "").strip().lower()
+    if "@" not in email or any(c.isspace() for c in email):
+        raise OrchError(f"invalid email {email!r}")
+    return email
+
+
+def set_web_user(con, email: str, role: str) -> None:
+    if role not in WEB_ROLES:
+        raise OrchError(f"role must be one of {', '.join(WEB_ROLES)}")
+    email = _web_email(email)
+    with tx(con):
+        con.execute("INSERT INTO web_user(email, role) VALUES(?,?) ON CONFLICT(email) DO UPDATE SET role=excluded.role",
+                    (email, role))
+
+
+def delete_web_user(con, email: str) -> None:
+    with tx(con):
+        if con.execute("DELETE FROM web_user WHERE email=?", (_web_email(email),)).rowcount == 0:
+            raise OrchError(f"web user {email!r} not found")
+
+
+def list_web_users(con) -> list[dict]:
+    return [dict(r) for r in con.execute("SELECT email, role FROM web_user ORDER BY email")]
+
+
+def web_role(con, email: str) -> str:
+    """Role of a signed-in web user; anyone not listed is a viewer."""
+    row = con.execute("SELECT role FROM web_user WHERE email=?", ((email or "").strip().lower(),)).fetchone()
+    return row["role"] if row else "viewer"
+
+
+def _web_audit(con, email: str, action: str, target, result: str) -> None:
+    con.execute("INSERT INTO web_audit(ts, email, action, target, result) VALUES(?,?,?,?,?)",
+                (now_str(), email, action, str(target), result))
+
+
+def list_web_audit(con, limit: int = 100) -> list[dict]:
+    return [dict(r) for r in con.execute("SELECT * FROM web_audit ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+def web_enqueue(con, name: str, email: str) -> tuple[int, str]:
+    """Queue a run from the web: operator only, job enabled with remote_run=1. Denials are audited too."""
+    with tx(con):
+        job = con.execute("SELECT * FROM job_def WHERE name=?", (name,)).fetchone()
+        if web_role(con, email) != "operator":
+            reason = "permission denied: operator role required"
+        elif job is None:
+            reason = f"job {name!r} not found"
+        elif not job["remote_run"]:
+            reason = f"job {name!r} does not allow remote run (turn on remote_run on the machine)"
+        elif not job["enabled"]:
+            reason = f"job {name!r} is disabled"
+        else:
+            reason = None
+            rid, status = _enqueue(con, job, "web")
+            add_log(con, rid, "INFO", f"queued from web by {email}")
+            _web_audit(con, email, "run", name, f"#{rid} {status}")
+        if reason:
+            _web_audit(con, email, "denied", name, f"run: {reason}")
+    if reason:
+        raise OrchError(reason)
+    return rid, status
+
+
+def web_cancel(con, run_id: int, email: str) -> str:
+    """Cancel a run from the web: operator only (any job: cancelling starts nothing). Denials are audited."""
+    with tx(con):
+        if web_role(con, email) != "operator":
+            reason = "permission denied: operator role required"
+        else:
+            try:
+                result, reason = _cancel_run(con, run_id, by=email), None
+                _web_audit(con, email, "cancel", run_id, result)
+            except OrchError as e:
+                reason = str(e)
+        if reason:
+            _web_audit(con, email, "denied", run_id, f"cancel: {reason}")
+    if reason:
+        raise OrchError(reason)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1775,6 +1891,8 @@ def _fields_from_args(args) -> dict:
     f = {dst: getattr(args, src) for src, dst in _FIELD_FLAGS.items() if getattr(args, src) is not None}
     if args.disabled:
         f["enabled"] = 0
+    if args.remote_run is not None:
+        f["remote_run"] = args.remote_run
     return f
 
 
@@ -1823,9 +1941,9 @@ def cmd_query(args) -> int:
     if args.json:
         _print_json(jobs)
         return 0
-    _print_table(["NAME", "TYPE", "QUEUE", "PRIO", "ENABLED", "SCHEDULE", "NEXT RUN", "AFTER"],
+    _print_table(["NAME", "TYPE", "QUEUE", "PRIO", "ENABLED", "REMOTE", "SCHEDULE", "NEXT RUN", "AFTER"],
                  [[j["name"], j["job_type"], j["queue"], j["priority"], "yes" if j["enabled"] else "no",
-                   schedule_summary(j), j["next_run_at"],
+                   "yes" if j["remote_run"] else "no", schedule_summary(j), j["next_run_at"],
                    f"{j['after_job']} ({j['after_on']})" if j["after_job"] else ""] for j in jobs])
     return 0
 
@@ -1864,6 +1982,25 @@ def cmd_runs(args) -> int:
                  [[r["id"], r["job_name"], r["queue"], r["status"], r["priority"], r["trigger"], r["attempt"],
                    r["scheduled_at"], r["started_at"], r["finished_at"], r["exit_code"],
                    (r["error"] or "")[:60]] for r in runs])
+    return 0
+
+
+def cmd_web_user(args) -> int:
+    con = connect()
+    if args.action == "list":
+        _print_table(["EMAIL", "ROLE"], [[u["email"], u["role"]] for u in list_web_users(con)])
+    elif args.action == "audit":
+        _print_table(["ID", "TIME", "EMAIL", "ACTION", "TARGET", "RESULT"],
+                     [[a["id"], a["ts"], a["email"], a["action"], a["target"], a["result"]]
+                      for a in list_web_audit(con, args.limit)])
+    elif not args.email:
+        raise OrchError(f"web-user {args.action}: EMAIL is required")
+    elif args.action == "remove":
+        delete_web_user(con, args.email)
+        print(f"removed web user {args.email!r}")
+    else:
+        set_web_user(con, args.email, args.action)
+        print(f"web user {args.email!r} is now {args.action}")
     return 0
 
 
@@ -1958,6 +2095,9 @@ def _add_job_flags(sp, creating: bool) -> None:
     g.add_argument("--after-on", dest="after_on", choices=AFTER_ON)
     g.add_argument("--desc")
     g.add_argument("--disabled", action="store_true")
+    g.add_argument("--remote-run", dest="remote_run", action="store_const", const=1,
+                   help="allow web operators to run this job")
+    g.add_argument("--no-remote-run", dest="remote_run", action="store_const", const=0)
     g = sp.add_argument_group("schedule (repeatable; on change any of these replaces all schedules)")
     g.add_argument("--cron", action="append", metavar="EXPR")
     g.add_argument("--every", action="append", metavar="INTERVAL")
@@ -2033,6 +2173,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--queue", default="default")
     sp.add_argument("--wait", type=int, default=60, help="seconds to wait for it to stop (0 = don't wait)")
     sp.set_defaults(func=cmd_stop_engine)
+
+    sp = sub.add_parser("web-user", help="web access: operator/viewer roles and the audit log")
+    sp.add_argument("action", choices=("list", "operator", "viewer", "remove", "audit"))
+    sp.add_argument("email", nargs="?", metavar="EMAIL")
+    sp.add_argument("--limit", type=int, default=100, help="audit: rows to show")
+    sp.set_defaults(func=cmd_web_user)
 
     sp = sub.add_parser("install-startup", help="register the engine with Windows Task Scheduler (prints by default)")
     sp.add_argument("--queue", default="default")

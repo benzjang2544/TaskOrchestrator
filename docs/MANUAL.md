@@ -270,6 +270,7 @@ startup
 | `--after-on` | After on | `success` | `success` = เมื่องานก่อนหน้าสำเร็จ, `failure` = เมื่อล้มเหลวจนหมดสิทธิ์ retry, `always` = ทั้งสองกรณี |
 | `--desc` | Description | — | คำอธิบาย |
 | `--disabled` | Enabled (ติ๊กออก) | เปิด | ปิดงานไว้ schedule จะไม่ทำงาน แต่ยังสั่ง Run now ได้ |
+| `--remote-run` / `--no-remote-run` | Remote run | ปิด | อนุญาตให้ operator สั่งรันงานนี้จากเว็บ (Phase 2) ต้องเปิดจากเครื่องนี้เท่านั้น งานที่ปิดอยู่ (`--disabled`) สั่งจากเว็บไม่ได้ |
 
 **dedup (การรันซ้ำซ้อน)**
 
@@ -657,11 +658,14 @@ prune [--days N]                        ล้างประวัติ (ค�
 engine [--queue Q] [--poll 1.0]         รัน engine ของคิว
 stop-engine [--queue Q] [--wait SEC]    หยุด engine ของคิวอย่างปลอดภัย (งานที่รันอยู่กลับเป็น Pending)
 install-startup --queue Q --trigger boot|logon [--user U] [--apply]
+web-user list | operator EMAIL | viewer EMAIL | remove EMAIL   สิทธิ์ของผู้ใช้เว็บ (ไม่อยู่ในรายชื่อ = viewer)
+web-user audit [--limit N]              ดูว่าใครสั่งอะไรจากเว็บ
 
 params : --command --file --args --cwd --conn --query --query-file --url --method
          --body --header K:V (ซ้ำได้) --expect --params JSON
 options: --queue --priority --timeout --retry --retry-delay --backoff --dedup allow|skip|coalesce
          --missed skip|run_once|run_all --after JOB --after-on success|failure|always --desc --disabled
+         --remote-run | --no-remote-run
 schedule: --cron EXPR --every INTERVAL --at 'YYYY-MM-DD HH:MM' --startup (ซ้ำได้)
 ```
 

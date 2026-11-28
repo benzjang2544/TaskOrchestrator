@@ -1,0 +1,108 @@
+"""Phase 2 S1: schema v3, remote_run, web roles, web_enqueue/web_cancel + audit."""
+from helpers import DBTestCase, orch
+
+CMD = {"command": "echo hi"}
+OP, VIEW = "op@example.com", "someone@example.com"
+
+
+class TestWebAccess(DBTestCase):
+    def setUp(self):
+        super().setUp()
+        orch.set_web_user(self.con, OP, "operator")
+
+    def audit(self):
+        return [(a["email"], a["action"], a["target"], a["result"])
+                for a in reversed(orch.list_web_audit(self.con))]
+
+    def test_migrates_v2_schema_keeps_rows(self):
+        path = f"{self.tmp}/v2.db"
+        old = orch.sqlite3.connect(path)
+        v2 = orch.SCHEMA.replace(",\n    remote_run      INTEGER NOT NULL DEFAULT 0", "")
+        v2 = v2[:v2.index("CREATE TABLE IF NOT EXISTS web_user")]
+        old.executescript(v2 + "PRAGMA user_version=2;")
+        old.execute("INSERT INTO job_def(name, job_type, params) VALUES('a', 'command', '{\"command\": \"x\"}')")
+        old.execute("INSERT INTO job_run(job_id, job_name, queue, status) VALUES(1, 'a', 'default', 'Succeeded')")
+        old.commit()
+        old.close()
+        con = orch.connect(path)
+        try:
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(orch.get_job(con, "a")["remote_run"], 0)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM job_run").fetchone()[0], 1)
+            self.assertEqual(orch.list_web_users(con), [])
+            orch.init_db(con)  # idempotent
+        finally:
+            con.close()
+
+    def test_remote_run_field(self):
+        self.assertEqual(orch.create_job(self.con, "a", "command", CMD)["remote_run"], 0)
+        self.assertEqual(orch.update_job(self.con, "a", remote_run=True)["remote_run"], 1)
+        self.assertEqual(orch.update_job(self.con, "a", priority=3)["remote_run"], 1)  # untouched stays
+        self.assertEqual(orch.create_job(self.con, "b", "command", CMD, remote_run=1)["remote_run"], 1)
+
+    def test_roles(self):
+        self.assertEqual(orch.web_role(self.con, "OP@Example.com "), "operator")
+        self.assertEqual(orch.web_role(self.con, VIEW), "viewer")  # not listed = viewer
+        orch.set_web_user(self.con, OP, "viewer")
+        self.assertEqual(orch.web_role(self.con, OP), "viewer")
+        orch.delete_web_user(self.con, OP)
+        self.assertEqual(orch.list_web_users(self.con), [])
+        for bad in (("x", "operator"), ("a@b.c", "admin")):
+            with self.assertRaises(orch.OrchError):
+                orch.set_web_user(self.con, *bad)
+        with self.assertRaises(orch.OrchError):
+            orch.delete_web_user(self.con, OP)
+
+    def test_web_enqueue_rules_and_audit(self):
+        orch.create_job(self.con, "allowed", "command", CMD, remote_run=1)
+        orch.create_job(self.con, "local", "command", CMD)
+        orch.create_job(self.con, "off", "command", CMD, remote_run=1, enabled=0)
+        for email, name in ((VIEW, "allowed"), (OP, "local"), (OP, "off"), (OP, "nope")):
+            with self.assertRaises(orch.OrchError):
+                orch.web_enqueue(self.con, name, email)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM job_run").fetchone()[0], 0)
+        rid, status = orch.web_enqueue(self.con, "allowed", OP)
+        rid2, status2 = orch.web_enqueue(self.con, "allowed", OP)  # bypasses dedup like manual
+        self.assertEqual((status, status2), ("Pending", "Pending"))
+        self.assertEqual(self.run_row(rid)["trigger"], "web")
+        self.assertIn(OP, orch.get_logs(self.con, rid)[0]["message"])
+        a = self.audit()
+        self.assertEqual([x[1] for x in a], ["denied"] * 4 + ["run", "run"])
+        self.assertIn("operator role required", a[0][3])
+        self.assertEqual(a[4], (OP, "run", "allowed", f"#{rid} Pending"))
+
+    def test_web_cancel(self):
+        orch.create_job(self.con, "local", "command", CMD)  # remote_run not needed to cancel
+        rid, _ = orch.enqueue(self.con, "local")
+        with self.assertRaises(orch.OrchError):
+            orch.web_cancel(self.con, rid, VIEW)
+        self.assertEqual(self.status(rid), "Pending")
+        self.assertEqual(orch.web_cancel(self.con, rid, OP), "Cancelled")
+        self.assertEqual(self.run_row(rid)["error"], f"cancelled by {OP}")
+        with self.assertRaises(orch.OrchError):
+            orch.web_cancel(self.con, rid, OP)  # already finished
+        rid2, _ = orch.enqueue(self.con, "local")
+        self.con.execute("UPDATE job_run SET status='Running' WHERE id=?", (rid2,))
+        self.assertEqual(orch.web_cancel(self.con, rid2, OP), "cancel requested")
+        self.assertEqual(self.run_row(rid2)["cancel_requested"], 1)
+        self.assertEqual([x[1] for x in self.audit()], ["denied", "cancel", "denied", "cancel"])
+
+    def test_local_cancel_unchanged(self):
+        orch.create_job(self.con, "a", "command", CMD)
+        rid, _ = orch.enqueue(self.con, "a")
+        self.assertEqual(orch.cancel_run(self.con, rid), "Cancelled")
+        self.assertEqual(self.run_row(rid)["error"], "cancelled by user")
+        self.assertEqual(orch.get_logs(self.con, rid)[-1]["message"], "cancelled while pending")
+
+    def test_cli(self):
+        self.cli("create", "a", "--type", "command", "--command", "echo hi", "--remote-run")
+        self.assertIn("yes", self.cli("query").stdout.splitlines()[-1].split()[4:6])
+        self.cli("change", "a", "--no-remote-run")
+        self.assertEqual(orch.get_job(self.con, "a")["remote_run"], 0)
+        self.cli("web-user", "operator", "Boss@Example.com")
+        self.assertIn("boss@example.com  operator", self.cli("web-user", "list").stdout)
+        self.cli("web-user", "remove", "boss@example.com")
+        self.assertEqual(self.cli("web-user", "operator", check=False).returncode, 2)  # EMAIL missing
+        orch.update_job(self.con, "a", remote_run=1)
+        orch.web_enqueue(self.con, "a", OP)
+        self.assertIn(OP, self.cli("web-user", "audit").stdout)
