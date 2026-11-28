@@ -188,6 +188,49 @@ class TestVerifier(unittest.TestCase):
             v.verify(make_jwt())
         self.assertEqual(cm.exception.status, 503)
 
+    def test_key_server_down_at_start_backs_off(self):
+        calls = [0]
+
+        def broken():
+            calls[0] += 1
+            raise OSError("down")
+        v = orch_web.AccessVerifier(TEAM, AUD, fetch_keys=broken, clock=lambda: self.now)
+        for _ in range(5):  # nothing cached: 503 each time, but one fetch attempt per minute
+            with self.assertRaises(orch_web.HttpError) as cm:
+                v.verify(make_jwt())
+            self.assertEqual(cm.exception.status, 503)
+        self.assertEqual(calls[0], 1)
+        v._fetch = self.keys
+        self.now += orch_web.KEYS_MIN_REFETCH + 1
+        self.assertEqual(v.verify(make_jwt(exp=int(self.now) + 3600)), OP)
+
+    def test_first_fetch_does_not_hold_the_lock(self):
+        started, release = threading.Event(), threading.Event()
+
+        def slow():
+            started.set()
+            release.wait(10)
+            return {"k1": (KEY[0], KEY[1])}
+        v = orch_web.AccessVerifier(TEAM, AUD, fetch_keys=slow, clock=lambda: self.now)
+        t = threading.Thread(target=v.verify, args=(make_jwt(),))
+        t.start()
+        self.assertTrue(started.wait(10))
+        err = []
+        done = threading.Event()
+
+        def second():
+            try:
+                v.verify(make_jwt())
+            except orch_web.HttpError as e:
+                err.append(e.status)
+            done.set()
+        threading.Thread(target=second).start()
+        self.assertTrue(done.wait(5), "a second request waited for the first key fetch")
+        self.assertEqual(err, [503])  # no keys yet: fails fast instead of queueing
+        release.set()
+        t.join(10)
+        self.assertEqual(v.verify(make_jwt()), OP)
+
     def test_rsa_verify_rejects_wrong_length_and_large_signature(self):
         n, e = KEY[0], KEY[1]
         self.assertFalse(orch_web.rsa_pkcs1_sha256_verify(n, e, b"m", b"\x01"))

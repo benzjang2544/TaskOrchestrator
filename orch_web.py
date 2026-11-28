@@ -114,26 +114,24 @@ class AccessVerifier:
         self._lock = threading.Lock()
 
     def _key(self, kid: str):
+        no_keys = HttpError(503, "cannot fetch Cloudflare Access signing keys")
         with self._lock:
             now = self._clock()
-            if self._fetched_at is None:  # nothing cached: every request needs these keys, so wait for them
-                try:
-                    self._keys, self._fetched_at = self._fetch(), now
-                    self._next_try = now + KEYS_MIN_REFETCH
-                except Exception as e:
-                    orch.log.warning("web: cannot fetch Access signing keys: %s", e)
-                    raise HttpError(503, "cannot fetch Cloudflare Access signing keys") from None
-                return self._keys.get(kid)
-            due = now - self._fetched_at > KEYS_TTL or kid not in self._keys
+            have = self._fetched_at is not None
+            due = not have or now - self._fetched_at > KEYS_TTL or kid not in self._keys
             if not due or now < self._next_try:
+                if not have:  # the first fetch is running or failed less than a minute ago
+                    raise no_keys
                 return self._keys.get(kid)
             self._next_try = now + KEYS_MIN_REFETCH  # one attempt per minute even while the fetch fails
-        # Refresh outside the lock: other requests keep using the cached keys meanwhile, and a slow or
-        # failing certs endpoint (10 s timeout) never stalls them.
+        # Fetch outside the lock: other requests keep using the cached keys meanwhile (or get 503 at once
+        # while none are cached), so a slow or failing certs endpoint (10 s timeout) never queues them up.
         try:
             keys = self._fetch()
         except Exception as e:
-            orch.log.warning("web: cannot refresh Access signing keys (using the cached ones): %s", e)
+            orch.log.warning("web: cannot fetch Access signing keys%s: %s", " (using the cached ones)" if have else "", e)
+            if not have:
+                raise no_keys from None
             return self._keys.get(kid)
         with self._lock:
             self._keys, self._fetched_at = keys, now
@@ -273,7 +271,7 @@ def run_logs(con, run_id: int, after: int, role: str) -> dict:
         run = orch.get_run(con, run_id)
     except orch.OrchError as e:
         raise HttpError(404, str(e))
-    lines, hidden = orch.web_logs(con, run_id, role, after)  # orch.py decides what a role may read
+    lines, hidden = orch.web_logs(con, run_id, role, after, MAX_LOG_LINES + 1)  # orch.py decides what a role may read
     return {"run": run, "lines": lines[:MAX_LOG_LINES], "more": len(lines) > MAX_LOG_LINES, "output_hidden": hidden}
 
 
@@ -284,6 +282,14 @@ RUN_PATH = re.compile(r"/api/jobs/([^/]+)/run")
 CANCEL_PATH = re.compile(r"/api/runs/(\d+)/cancel")
 SCREEN_PATH = re.compile(r"/api/screen/([^/]+)")
 VIDEO_PATH = re.compile(r"/api/runs/(\d+)/video")
+
+
+def _number(raw: str, what: str) -> int:
+    """A non-negative integer from the request. ASCII digits only ("\u00b2".isdigit() is True but int() refuses
+    it), and short enough for SQLite's 64-bit integers."""
+    if not re.fullmatch(r"[0-9]{1,15}", raw):
+        raise HttpError(400, f"{what} must be a number")
+    return int(raw)
 
 
 def _http_error(e: orch.OrchError) -> HttpError:
@@ -398,12 +404,10 @@ class Handler(BaseHTTPRequestHandler):
                 con.close()
         m = LOGS_PATH.fullmatch(url.path)
         if m:
-            after = parse_qs(url.query).get("after", ["0"])[0]
-            if not after.isdigit():
-                raise HttpError(400, "after must be a log id (a number)")
+            after = _number(parse_qs(url.query).get("after", ["0"])[0], "after (a log id)")
             con = orch.connect()
             try:
-                return 200, None, run_logs(con, int(m.group(1)), int(after), role)
+                return 200, None, run_logs(con, _number(m.group(1), "run id"), after, role)
             finally:
                 con.close()
         m = SCREEN_PATH.fullmatch(url.path)
@@ -411,10 +415,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._screen(unquote(m.group(1)), email)
         m = VIDEO_PATH.fullmatch(url.path)
         if m:
-            n = parse_qs(url.query).get("n", ["1"])[0]
-            if not n.isdigit():
-                raise HttpError(400, "n must be a video part number")
-            return self._video(int(m.group(1)), int(n), email)
+            n = _number(parse_qs(url.query).get("n", ["1"])[0], "n (a video part)")
+            return self._video(_number(m.group(1), "run id"), n, email)
         raise HttpError(404, "not found")
 
     def _screen(self, queue: str, email: str):
@@ -425,13 +427,13 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(403, VIEW_ONLY)
         con = orch.connect()
         try:
-            known = {j["queue"] for j in orch.list_jobs(con)} | {h["queue"] for h in orch.screen_helper_states(con)}
-            if queue not in known:
-                raise HttpError(404, f"queue {queue!r} not found")
-            try:
+            try:  # the role first: a viewer gets 403 for every name, so it cannot tell which queues exist
                 st = orch.screen_watch(con, queue, email)
             except orch.OrchError as e:
                 raise _http_error(e) from None
+            known = {j["queue"] for j in orch.list_jobs(con)} | {h["queue"] for h in orch.screen_helper_states(con)}
+            if queue not in known:
+                raise HttpError(404, f"queue {queue!r} not found")
         finally:
             con.close()
         path = orch.live_image_path(queue)
@@ -476,7 +478,7 @@ class Handler(BaseHTTPRequestHandler):
         if not (run_m or cancel_m):
             raise HttpError(404, "not found")
         length = self.headers.get("Content-Length", "0")
-        if not length.isdigit() or int(length) > MAX_BODY:
+        if not re.fullmatch(r"[0-9]{1,15}", length) or int(length) > MAX_BODY:
             raise HttpError(413, f"request body must be at most {MAX_BODY} bytes")
         self.rfile.read(int(length))  # no body is used; read it so the connection stays clean
         # CSRF: a form on another site cannot set this header, and its Origin would not match our Host.
@@ -492,7 +494,7 @@ class Handler(BaseHTTPRequestHandler):
             if run_m:
                 rid, st = orch.web_enqueue(con, unquote(run_m.group(1)), email)  # the page sends encodeURIComponent
                 return 200, None, {"run_id": rid, "status": st}
-            return 200, None, {"result": orch.web_cancel(con, int(cancel_m.group(1)), email)}
+            return 200, None, {"result": orch.web_cancel(con, _number(cancel_m.group(1), "run id"), email)}
         except orch.OrchError as e:
             raise _http_error(e) from None
         finally:
@@ -895,6 +897,7 @@ function enginePill(e) {
   if (e.paused) return h("span", { class: "pill s-paused" }, "คิว pause อยู่");
   return h("span", { class: "pill s-on" }, "engine ทำงาน");
 }
+const hostLine = (e) => (e.host ? `${e.host} · heartbeat ${showTs(e.heartbeat)}` : "–");
 const failedCount = () => (S.data && ((S.data.today.Dead || 0))) || 0;
 
 // ---- server ----
@@ -910,7 +913,9 @@ async function refresh() {
   try {
     const d = await api("/api/state");
     S.data = d; S.updatedAt = Date.now(); S.error = null;
-    const sig = JSON.stringify(Object.assign({}, d, { now: null }));
+    // Heartbeats change every few seconds: they are updated in place (renderChrome), not by a re-render
+    // that would close an open <select> and drop the keyboard focus.
+    const sig = JSON.stringify(d, (k, v) => (k === "now" || k === "heartbeat" ? undefined : v));
     if (sig !== S.sig) { S.sig = sig; render(); } else { renderChrome(); }
     if (S.sel != null) { await pollLog(); updateDrawer(); }
   } catch (e) { S.error = e.message; renderChrome(); }
@@ -923,7 +928,7 @@ function schedule() {
 
 // ---- navigation (a history entry per view: the back button works) ----
 function go(view) { closeRun(true); if (location.hash !== "#" + view) location.hash = view; else { S.view = view; render(); } }
-function fromHash() { const v = (location.hash || "").slice(1); S.view = VIEWS[v] ? v : "overview"; }
+function fromHash() { const v = (location.hash || "").slice(1); S.view = Object.prototype.hasOwnProperty.call(VIEWS, v) ? v : "overview"; }
 function renderNav() {
   const items = Object.entries(VIEWS).map(([k, label]) => ({ k, label, count: k === "runs" ? failedCount() : 0 }));
   const mk = (cls, it) => h("button", { class: cls, type: "button", "aria-current": S.view === it.k ? "page" : null, onclick: () => go(it.k) },
@@ -958,7 +963,7 @@ function viewOverview() {
             h("dt", {}, "รอคิว"), h("dd", { class: "num" }, waiting ? waiting + " งาน" : "–"),
             operator() ? [h("dt", {}, "ตัวจับภาพ"), h("dd", {}, !sc ? "ไม่ได้ติดตั้ง"
               : h("span", { class: "state-line" }, h("span", { class: `dot ${sc.helper_running ? "on" : "off"}` }), sc.helper_running ? "ทำงาน" : "ไม่ทำงาน"))] : null,
-            h("dt", {}, "เครื่อง"), h("dd", {}, e.host ? `${e.host} · heartbeat ${showTs(e.heartbeat)}` : "–")),
+            h("dt", {}, "เครื่อง"), h("dd", { "data-hb": e.queue }, hostLine(e))),
           cur && sc && sc.helper_running && operator() ? h("button", { class: "btn", type: "button", onclick: () => openRun(cur, "screen") }, icon("eye"), "ดูหน้าจอสด") : null);
       }))),
     h("section", { class: "section" }, h("h2", {}, "ล้มเหลวล่าสุด"), runList(fails, "ยังไม่มีงานที่ล้มเหลว")),
@@ -1172,8 +1177,9 @@ async function cancelRun(r) {
 
 // ---- live view: each image request keeps capture on for 30 s, so stopping the requests (pause, hidden tab,
 // closed drawer) is what turns capture off on the machine ----
-let liveTimer = null, liveUrl = null;
-function stopLive() { clearInterval(liveTimer); liveTimer = null; }
+let liveTimer = null, liveUrl = null, liveBusy = false;
+function dropLiveImage() { if (liveUrl) URL.revokeObjectURL(liveUrl); liveUrl = null; }
+function stopLive() { clearInterval(liveTimer); liveTimer = null; if (!$("live-img")) dropLiveImage(); }
 function syncLive() {
   stopLive();
   if (S.sel == null || S.tab !== "screen" || !$("live-box")) return;
@@ -1184,13 +1190,19 @@ function syncLive() {
   pollLive(); liveTimer = setInterval(pollLive, LIVE_MS);
 }
 async function pollLive() {
-  const r = S.selRun;
-  if (!r || !$("live-box")) return stopLive();
+  const r = S.selRun, box = $("live-box");
+  if (!r || !box) return stopLive();
+  if (liveBusy) return;  // one request at a time: a slow answer must not be overtaken by an older frame
+  liveBusy = true;
+  // An answer is used only by the panel that asked: the drawer may have closed or moved to another run.
+  const mine = () => $("live-box") === box && S.tab === "screen" && S.selRun && S.selRun.id === r.id;
   try {
     const res = await fetch("/api/screen/" + encodeURIComponent(r.queue), { cache: "no-store", credentials: "same-origin", headers: { "X-Orch-Request": "1" } });
-    if (!$("live-box") || S.tab !== "screen") return;
+    if (!mine()) return;
     if (res.status === 200) {
-      const url = URL.createObjectURL(await res.blob());
+      const blob = await res.blob();
+      if (!mine()) return;
+      const url = URL.createObjectURL(blob);
       let img = $("live-img");
       if (!img) { img = h("img", { id: "live-img", alt: "หน้าจอของเครื่อง คิว " + r.queue }); fill($("live-box"), img); }
       img.src = url;
@@ -1198,13 +1210,15 @@ async function pollLive() {
       liveUrl = url;
       $("live-status").textContent = "ภาพเมื่อ " + new Date().toLocaleTimeString("th-TH");
     } else if (res.status === 204) {
-      fill($("live-box"), h("div", { class: "waiting" }, LIVE_STATUS[res.headers.get("X-Orch-Screen")] || "ยังไม่มีภาพ"));
+      fill(box, h("div", { class: "waiting" }, LIVE_STATUS[res.headers.get("X-Orch-Screen")] || "ยังไม่มีภาพ"));
+      dropLiveImage();
       $("live-status").textContent = "";
     } else {
       const d = await res.json().catch(() => ({}));
-      $("live-status").textContent = d.error || (res.status + " " + res.statusText);
+      if (mine()) $("live-status").textContent = d.error || (res.status + " " + res.statusText);
     }
-  } catch (e) { $("live-status").textContent = "ดึงภาพไม่ได้: " + e.message; }
+  } catch (e) { if (mine()) $("live-status").textContent = "ดึงภาพไม่ได้: " + e.message; }
+  finally { liveBusy = false; }
 }
 
 // ---- dialog + toast (the page's own: native ask() blocks the poll and looks foreign on phones) ----
@@ -1230,6 +1244,7 @@ function renderChrome() {
     const local = S.data.mode === "local";
     $("who").textContent = local ? "ดูอย่างเดียว (ไม่มีการล็อกอิน)" : `${S.data.user.email} · ${S.data.user.role}`;
     $("rail-clock").textContent = "เวลาเครื่อง " + showTs(S.data.now);
+    for (const e of S.data.engines) { const dd = document.querySelector(`[data-hb="${CSS.escape(e.queue)}"]`); if (dd) dd.textContent = hostLine(e); }
     const host = S.data.engines.find((e) => e.host);
     $("rail-host").textContent = host ? "เครื่อง " + host.host : "";
     if (S.view === "overview") $("page-sub").textContent = "สถานะของทุกคิว · เวลาเครื่อง " + showTs(S.data.now);

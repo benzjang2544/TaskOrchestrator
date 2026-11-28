@@ -120,9 +120,11 @@ function Set-InstallAcl([string]$Dir, [string[]]$Writers) {
 }
 
 function Set-PrivateAcl([string]$Dir, [string[]]$Writers) {
-    # videos\ and screen\ may show customer data or passwords: no Users read access (unlike the rest of the folder,
-    # which Set-InstallAcl leaves readable). The web runs as SYSTEM and the screen helper as a writer, so both can
-    # still use them. Run after Set-InstallAcl, whose /reset /T puts every child back to plain inheritance.
+    # videos\ and screen\ may show customer data or passwords, logs\ holds operator e-mails (web.log) and
+    # backup\ holds full copies of orch.db: no Users read access (unlike the rest of the folder, which
+    # Set-InstallAcl leaves readable). The engines, the web and the screen helper run as SYSTEM or a writer,
+    # so all of them can still use these folders. Run after Set-InstallAcl, whose /reset /T puts every child
+    # back to plain inheritance.
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     $grants = @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
     foreach ($w in $Writers) { $grants += "${w}:(OI)(CI)M" }
@@ -348,8 +350,8 @@ try {
         if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $writers += $w }
     }
     Set-InstallAcl $InstallDir $writers
-    foreach ($sub in 'videos', 'screen') { Set-PrivateAcl (Join-Path $InstallDir $sub) $writers }
-    Ok "เขียนได้เฉพาะ SYSTEM, Administrators, $($writers -join ', ') (ผู้ใช้อื่นอ่านได้อย่างเดียว ยกเว้น videos และ screen ที่อ่านไม่ได้เลย)"
+    foreach ($sub in 'videos', 'screen', 'logs', 'backup') { Set-PrivateAcl (Join-Path $InstallDir $sub) $writers }
+    Ok "เขียนได้เฉพาะ SYSTEM, Administrators, $($writers -join ', ') (ผู้ใช้อื่นอ่านได้อย่างเดียว ยกเว้น videos, screen, logs และ backup ที่อ่านไม่ได้เลย)"
     $others = @($writers | Select-Object -Skip 1)
     if ($others) {
         Warn "$($others -join ', ') สั่งงานให้รันในนาม SYSTEM ได้ จึงเท่ากับมีสิทธิ์ admin ของเครื่องนี้"

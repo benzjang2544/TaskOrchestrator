@@ -120,6 +120,30 @@ class TestWebAccess(DBTestCase):
             orch.web_enqueue(self.con, "allowed", VIEW)
         self.assertEqual(len(self.audit()), 3)
 
+    def test_denials_with_new_targets_are_capped_per_email(self):
+        for i in range(50):  # a viewer script trying a new job name each time
+            with self.assertRaises(orch.PermissionDenied):
+                orch.web_enqueue(self.con, f"guess-{i}", VIEW)
+        self.assertEqual(len(self.audit()), orch.DENIED_AUDIT_MAX)
+        orch.set_web_user(self.con, "other@example.com", "viewer")
+        with self.assertRaises(orch.PermissionDenied):  # the cap is per email
+            orch.web_enqueue(self.con, "guess-0", "other@example.com")
+        self.assertEqual(len(self.audit()), orch.DENIED_AUDIT_MAX + 1)
+
+    def test_audit_target_is_cut_to_a_bounded_length(self):
+        with self.assertRaises(orch.PermissionDenied):
+            orch.web_enqueue(self.con, "x" * 60000, VIEW)
+        self.assertEqual(len(self.audit()[0][2]), orch.AUDIT_TARGET_MAX)
+
+    def test_log_reads_are_limited_in_sql(self):
+        orch.create_job(self.con, "a", "command", CMD)
+        rid, _ = orch.enqueue(self.con, "a")
+        for i in range(10):
+            orch.add_log(self.con, rid, "OUT" if i % 2 else "INFO", f"line {i}")
+        lines = orch.get_logs(self.con, rid, 0, output=False, limit=3)
+        self.assertEqual([l["message"] for l in lines], ["line 0", "line 2", "line 4"])
+        self.assertEqual(len(orch.get_logs(self.con, rid)), 10)
+
     def test_run_status_counts_for_the_overview(self):
         def run(status, finished):
             self.con.execute("INSERT INTO job_run(job_id, job_name, queue, status, finished_at) VALUES(1,'a','q',?,?)",
@@ -162,7 +186,7 @@ class TestWebAccess(DBTestCase):
         self.assertEqual(orch.audit_days(), 365)
         orch.os.environ["ORCH_AUDIT_DAYS"] = "730"
         self.assertEqual(orch.audit_days(), 730)
-        for bad in ("0", "1y", "-5"):
+        for bad in ("0", "1y", "-5", "\u00b2", "9" * 5000):  # "\u00b2".isdigit() is True, int() refuses it
             orch.os.environ["ORCH_AUDIT_DAYS"] = bad
             with self.assertRaisesRegex(orch.OrchError, "ORCH_AUDIT_DAYS"):
                 orch.audit_days()
@@ -171,13 +195,13 @@ class TestWebAccess(DBTestCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("ORCH_AUDIT_DAYS", r.stderr)
 
-    def test_prune_all_prunes_runs_and_audit(self):
+    def test_prune_verb_prunes_runs_and_audit(self):
         orch.create_job(self.con, "a", "command", CMD)
         self.con.execute("INSERT INTO job_run(job_id, job_name, queue, status, finished_at) VALUES(1,'a','default','Succeeded',"
                          "'2000-01-01 00:00:00')")
         self.con.execute("INSERT INTO web_audit(ts, email, action, target, result) VALUES('2000-01-01 00:00:00',?,?,?,?)",
                          (OP, "run", "a", "#1"))
-        self.assertEqual(orch.prune_all(self.con, 30, 365), (1, 1))
+        self.assertEqual((orch.prune(self.con, 30), orch.prune_web_audit(self.con, 365)), (1, 1))
         r = self.cli("prune", "--days", "30")
         self.assertIn("web audit", r.stdout)
         # the web's hourly housekeeping does the same for the audit
@@ -185,6 +209,18 @@ class TestWebAccess(DBTestCase):
         self.con.execute("INSERT INTO web_audit(ts, email, action, target, result) VALUES('2000-01-01 00:00:00',?,?,?,?)",
                          (OP, "run", "a", "#1"))
         self.assertEqual(orch_web.prune_audit_once(365), 1)
+
+    def test_bad_audit_setting_does_not_stop_pruning_runs(self):
+        orch.create_job(self.con, "a", "command", CMD)
+        self.con.execute("INSERT INTO job_run(job_id, job_name, queue, status, finished_at) VALUES(1,'a','default','Succeeded',"
+                         "'2000-01-01 00:00:00')")
+        orch.os.environ["ORCH_AUDIT_DAYS"] = "1y"
+        self.addCleanup(orch.os.environ.pop, "ORCH_AUDIT_DAYS", None)
+        r = self.cli("prune", "--days", "30", check=False)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("ORCH_AUDIT_DAYS", r.stderr)
+        self.assertIn("pruned 1 run(s)", r.stdout)
+        self.assertEqual(len(orch.list_runs(self.con)), 0)
 
     def test_local_cancel_unchanged(self):
         orch.create_job(self.con, "a", "command", CMD)

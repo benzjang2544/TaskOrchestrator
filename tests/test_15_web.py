@@ -1,7 +1,11 @@
 """Phase 2 S2: orch_web.py in local (--no-auth) mode: GET page + API, every POST refused."""
 import json
 import os
+import shutil
+import subprocess
+import tempfile
 import threading
+import unittest
 import urllib.error
 import urllib.request
 
@@ -107,6 +111,8 @@ class TestWebLocal(DBTestCase):
     def test_bad_input(self):
         self.assertEqual(self.get_json("/api/runs/999/logs")[0], 404)
         self.assertEqual(self.get_json("/api/runs/1/logs?after=x")[0], 400)
+        self.assertEqual(self.get_json("/api/runs/1/logs?after=%C2%B2")[0], 400)  # "\u00b2".isdigit() is True
+        self.assertEqual(self.get_json("/api/runs/1/logs?after=" + "9" * 30)[0], 400)  # past SQLite's integer
         self.assertEqual(self.get_json("/api/runs/abc/logs")[0], 404)
         self.assertEqual(self.get_json("/nope")[0], 404)
         self.assertEqual(self.get_json("/api/state/../app.js")[0], 404)
@@ -127,6 +133,22 @@ class TestWebLocal(DBTestCase):
         self.assertEqual(orch.get_run(self.con, rid)["status"], "Pending")  # nothing changed
         self.assertEqual(len(orch.list_runs(self.con)), 1)
         self.assertEqual(len(orch.list_web_audit(self.con)), audit_before)  # refused before reaching orch.py
+
+
+class TestPageScript(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "node is not installed (only used to check the page script)")
+    def test_script_parses(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "app.js")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(orch_web.APP_JS)
+            r = subprocess.run(["node", "--check", path], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_view_names_from_the_hash_are_own_keys_only(self):
+        # "#__proto__" or "#constructor" would otherwise pass VIEWS[v] and break render()
+        self.assertNotIn("VIEWS[v] ?", orch_web.APP_JS)
+        self.assertIn("Object.prototype.hasOwnProperty.call(VIEWS, v)", orch_web.APP_JS)
 
 
 class TestWebCli(DBTestCase):

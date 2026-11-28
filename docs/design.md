@@ -1,6 +1,6 @@
 # Phase 2 Design: สั่งงาน Orch ผ่าน Web
 
-Level: R · อ้างอิง `docs/req.md` (อนุมัติ 2026-11-27) · สถานะ: **2A: GATE A ผ่าน 2026-11-27** · **2B: GATE A ผ่าน 2026-11-28** (หัวข้อ 9, โค้ดเริ่มหลัง test ของ 2A ผ่าน) · S1 เขียนแล้ว (2026-11-27) · S2–S5 เขียนแล้ว (2026-11-28) · S1–S5 test ทั้งชุดผ่าน (176 test, skip 1 = stress) และ `ORCH_STRESS=1` ผ่าน 3 รอบติด บนเครื่องที่ไม่มี Comodo 2026-11-28 (commit `ad65b2d`) · B1–B5 เขียนแล้ว (2026-11-28) · หลังแก้ผลรีวิวและออกแบบหน้าเว็บใหม่ test ทั้งชุดผ่าน (232 test, skip 1) และ `ORCH_STRESS=1` ผ่าน · รอ UAT + GATE B
+Level: R · อ้างอิง `docs/req.md` (อนุมัติ 2026-11-27) · สถานะ: **2A: GATE A ผ่าน 2026-11-27** · **2B: GATE A ผ่าน 2026-11-28** (หัวข้อ 9, โค้ดเริ่มหลัง test ของ 2A ผ่าน) · S1 เขียนแล้ว (2026-11-27) · S2–S5 เขียนแล้ว (2026-11-28) · S1–S5 test ทั้งชุดผ่าน (176 test, skip 1 = stress) และ `ORCH_STRESS=1` ผ่าน 3 รอบติด บนเครื่องที่ไม่มี Comodo 2026-11-28 (commit `ad65b2d`) · B1–B5 เขียนแล้ว (2026-11-28) · หลังแก้ผลรีวิวและออกแบบหน้าเว็บใหม่ test ทั้งชุดผ่าน · แก้ผลรีวิวรอบสอง (schema v5) 2026-11-29 test ทั้งชุดผ่าน (241 test, skip 1) และ `ORCH_STRESS=1` ผ่าน · รอ UAT + GATE B
 
 หัวข้อ 1–8, 10–11 เป็น design ของ 2A (F1–F3) ส่วนหัวข้อ 9 เป็น design ของ 2B (F4–F5) ซึ่ง GATE A ผ่านเมื่อ 2026-11-28
 2B ใช้ helper แยกจาก engine จึงไม่ต้องแก้ engine
@@ -171,7 +171,7 @@ session ผู้ใช้ (logon)                          session 0 (SYSTEM)
   Orch **ไม่แจกและไม่ติดตั้ง ffmpeg ให้** เพราะ build ทั่วไปเป็น GPL ส่วน Orch เป็น Apache-2.0 MANUAL จะบอกวิธีลงเอง (เช่น `winget install Gyan.FFmpeg`)
 - ถ้า helper ไม่ทำงาน คิวยังรันตามปกติ แค่ไม่มีวิดีโอหรือภาพสด และเว็บแสดงว่า "ไม่มีตัวจับภาพ"
 
-### 9.3 Data shape (schema v4)
+### 9.3 Data shape (schema v4, เพิ่มใน v5)
 
 ```sql
 CREATE TABLE IF NOT EXISTS screen_helper (
@@ -186,6 +186,8 @@ CREATE TABLE IF NOT EXISTS screen_helper (
 - migrate แบบ `CREATE TABLE IF NOT EXISTS` เหมือน v2→v3 และ `orch.py` รุ่นก่อนยังเปิด DB v4 ได้ (มองข้ามตารางนี้) จึงย้อนกลับได้
 - **ไม่เก็บว่า run ไหนมีวิดีโอใน DB** ใช้ไฟล์เป็นตัวบอก (`videos/run-<id>-<n>.mp4` ข้าง DB) เพื่อไม่ให้ข้อมูลใน DB กับไฟล์บนดิสก์ไม่ตรงกัน
 - ภาพสดเป็นไฟล์เดียวต่อคิว `screen/<queue>.jpg` และถูกเขียนทับทุกเฟรม
+- v5 (หลังรีวิวรอบสอง 2026-11-29): ตาราง `screen_watcher (queue, email, until)` เก็บการดูของ operator แต่ละคน เพื่อบันทึก audit ครั้งเดียวต่อการดูหนึ่งรอบ
+  และ index ของ `web_audit` (`email, action, ts` และ `ts`) ไม่แก้ตารางเดิม `orch.py` รุ่นก่อนจึงยังเปิด DB v5 ได้
 
 ### 9.4 F4 อัดวิดีโอเมื่อจบแบบ Error
 
@@ -225,8 +227,8 @@ x264 รอ lookahead ประมาณ 8 วินาที, keyframe ห่�
 ### 9.5 F5 ดูหน้าจอสด
 
 1. operator เปิดดูภาพสด → เว็บเรียก `screen_watch(con, queue, email)` ใน `orch.py` ซึ่งตั้ง `watch_until = now + 30s`
-   และบันทึก `web_audit` action `screen` เฉพาะตอนเริ่มดูรอบใหม่ (ตอนที่ `watch_until` เดิมหมดอายุแล้ว) ไม่ใช่ทุกเฟรม
-   (แก้หลังรีวิว 2026-11-28: operator คนที่สองที่เข้ามาดูระหว่างที่คนแรกดูอยู่ก็ถูกบันทึกด้วย ดู TECHNICAL §7)
+   และบันทึก `web_audit` action `screen` ครั้งเดียวต่อการดูหนึ่งรอบของ operator แต่ละคน (ตาราง `screen_watcher`) ไม่ใช่ทุกเฟรม
+   (แก้หลังรีวิว 2026-11-28 และ 2026-11-29: operator คนที่สองถูกบันทึกด้วย และคนที่ดูต่อเนื่องไม่ได้แถวใหม่ทุก 30 วินาที ดู TECHNICAL §7)
 2. helper เห็นว่า `watch_until > now` **และ**คิวมี run ที่ `Running` อยู่ → เปิด
    `ffmpeg -f gdigrab -framerate 0.5 -i desktop -vf scale=1280:-2 -q:v 8 -update 1 -atomic_writing 1 screen/<queue>.jpg`
    (เขียนไฟล์ใหม่แล้วเปลี่ยนชื่อทับ เว็บจึงไม่อ่านได้ไฟล์ที่เขียนไม่ครึ่ง)

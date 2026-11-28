@@ -14,6 +14,26 @@ WIN = os.name == "nt"
 
 class TestScreenHelper(DBTestCase):
 
+    def test_migrates_v4_schema_adds_watchers_and_audit_indexes(self):
+        path = f"{self.tmp}/v4.db"
+        old = orch.sqlite3.connect(path)
+        v4 = orch.SCHEMA[:orch.SCHEMA.index("CREATE TABLE IF NOT EXISTS screen_watcher")]
+        old.executescript(v4 + "PRAGMA user_version=4;")
+        old.execute("INSERT INTO web_audit(ts, email, action, target, result) VALUES('2026-11-28 10:00:00','a','run','j','#1')")
+        old.commit()
+        old.close()
+        con = orch.connect(path)
+        try:
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 5)
+            names = {r[0] for r in con.execute("SELECT name FROM sqlite_master")}
+            self.assertLessEqual({"screen_watcher", "ix_web_audit_who", "ix_web_audit_ts"}, names)
+            self.assertEqual(len(orch.list_web_audit(con)), 1)
+            plan = " ".join(r[3] for r in con.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM web_audit WHERE email='a' AND action='denied' AND ts>='x'"))
+            self.assertIn("ix_web_audit_who", plan)
+        finally:
+            con.close()
+
     def test_migrates_v3_schema_keeps_rows(self):
         path = f"{self.tmp}/v3.db"
         old = orch.sqlite3.connect(path)
@@ -26,7 +46,7 @@ class TestScreenHelper(DBTestCase):
         old.close()
         con = orch.connect(path)
         try:
-            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], orch.SCHEMA_VERSION)
             self.assertEqual(orch.get_job(con, "a")["remote_run"], 1)
             self.assertEqual(con.execute("SELECT COUNT(*) FROM job_run").fetchone()[0], 1)
             self.assertEqual(len(orch.list_web_users(con)), 1)
@@ -474,7 +494,10 @@ class TestScreenWatch(DBTestCase):
             orch.screen_watch(self.con, "ui", "op@example.com")
         self.assertEqual(len(self.screen_audits()), 1)
         self.assertEqual(self.screen_audits()[0]["email"], "op@example.com")
-        self.con.execute("UPDATE screen_helper SET watch_until='2000-01-01 00:00:00'")  # the viewing ended
+        self.con.execute("UPDATE web_audit SET ts='2000-01-01 00:00:00'")  # watching on, minutes after its row
+        orch.screen_watch(self.con, "ui", "op@example.com")
+        self.assertEqual(len(self.screen_audits()), 1)  # still the same viewing: no row every 30 s
+        self.con.execute("UPDATE screen_watcher SET until='2000-01-01 00:00:00'")  # the viewing ended
         orch.screen_watch(self.con, "ui", "op@example.com")
         self.assertEqual(len(self.screen_audits()), 2)
         self.assertTrue(orch.screen_helper_states(self.con)[0]["watching"])
@@ -484,7 +507,11 @@ class TestScreenWatch(DBTestCase):
         orch.screen_watch(self.con, "ui", "op@example.com")
         orch.screen_watch(self.con, "ui", "op2@example.com")  # joins while the first watch is still on
         orch.screen_watch(self.con, "ui", "op@example.com")
+        orch.screen_watch(self.con, "ui", "op2@example.com")
         self.assertEqual(sorted(a["email"] for a in self.screen_audits()), ["op2@example.com", "op@example.com"])
+        self.con.execute("UPDATE screen_watcher SET until='2000-01-01 00:00:00' WHERE email='op@example.com'")
+        orch.screen_watch(self.con, "ui", "op@example.com")  # came back after leaving: a new viewing
+        self.assertEqual(len(self.screen_audits()), 3)
 
     def test_viewer_is_denied_and_audited(self):
         with self.assertRaisesRegex(orch.OrchError, "operator role required"):

@@ -514,7 +514,8 @@ python orch.py engine --queue default       :: หรือ orch_engine.bat defa
 - ถ้าตัดการเชื่อมต่อหรือย่อหน้าต่าง Remote Desktop ภาพที่จับได้อาจเป็นสีดำ (UiPath แบบ Attended ก็ทำงานไม่ได้ในสภาพนี้เช่นกัน)
 - วิดีโออาจเริ่มช้ากว่างานประมาณ 1 วินาที และถ้าตัวจับภาพเริ่มใหม่ระหว่างงาน วิดีโอจะแบ่งเป็นหลายส่วน (`วิดีโอ 1`, `วิดีโอ 2`)
 - วิดีโอและภาพสดอาจมีข้อมูลลูกค้าหรือรหัสผ่านบนจอ ไฟล์อยู่บนเครื่องนี้เท่านั้น และ `tools\backup_db.py` จะไม่ backup โฟลเดอร์ `videos`
-  setup ตั้งสิทธิ์ของ `videos` และ `screen` ให้ผู้ใช้ทั่วไปบนเครื่องเปิดอ่านไม่ได้ (เข้าได้เฉพาะ SYSTEM, Administrators และ user ของ robot)
+  setup ตั้งสิทธิ์ของ `videos`, `screen`, `logs` (มีอีเมลของผู้ใช้เว็บ) และ `backup` (สำเนา `orch.db`) ให้ผู้ใช้ทั่วไปบนเครื่องเปิดอ่านไม่ได้
+  (เข้าได้เฉพาะ SYSTEM, Administrators และ user ของ robot) ถ้าตั้ง `tools\backup_db.py` ให้เก็บที่อื่น ต้องตั้งสิทธิ์โฟลเดอร์นั้นเอง
   ถ้าติดตั้งเองโดยไม่ใช้ setup ต้องตั้งสิทธิ์นี้เอง
 
 **ถ้ามีปัญหา:** ดู `C:\Orch\logs\screen-ui.log` (ตัวจับภาพ เช่น `not started: ffmpeg not found`) และ `C:\Orch\logs\ffmpeg-ui.log` (error ของ ffmpeg)

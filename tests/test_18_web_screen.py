@@ -95,6 +95,7 @@ class TestLiveEndpoint(WebScreenCase):
         self.assertEqual(self.req("/api/screen/ui", live_header=False)[0], 403)  # <img src> from another site
         self.assertEqual(self.req("/api/screen/ui", email=None)[0], 401)
         self.assertEqual(self.req("/api/screen/nope")[0], 404)
+        self.assertEqual(self.req("/api/screen/nope", email=VIEW)[0], 403)  # a viewer learns no queue names
         self.assertEqual(self.req("/api/screen/ui", email=None, host=self.local)[0], 403)  # --no-auth: view only
         self.assertFalse(orch.screen_helper_states(self.con)[0]["watching"])  # none of these turned capture on
         self.assertEqual(self.audit("screen"), [])

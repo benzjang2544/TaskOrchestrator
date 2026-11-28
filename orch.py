@@ -28,7 +28,8 @@ if __name__ == "__main__":
     # a second copy whose OrchError main() cannot catch.
     sys.modules.setdefault("orch", sys.modules[__name__])
 
-SCHEMA_VERSION = 4  # 2: engine_lock.stop_requested; 3: job_def.remote_run, web_user, web_audit; 4: screen_helper
+SCHEMA_VERSION = 5  # 2: engine_lock.stop_requested; 3: job_def.remote_run, web_user, web_audit; 4: screen_helper;
+                    # 5: screen_watcher, web_audit indexes
 TS_FMT = "%Y-%m-%d %H:%M:%S"
 ORCH_FILE = os.path.abspath(__file__)
 
@@ -345,6 +346,16 @@ CREATE TABLE IF NOT EXISTS screen_helper (
     heartbeat   TEXT NOT NULL,
     watch_until TEXT
 );
+
+CREATE TABLE IF NOT EXISTS screen_watcher (
+    queue TEXT NOT NULL,
+    email TEXT NOT NULL COLLATE NOCASE,
+    until TEXT NOT NULL,
+    PRIMARY KEY (queue, email)
+);
+
+CREATE INDEX IF NOT EXISTS ix_web_audit_who ON web_audit(email, action, ts);
+CREATE INDEX IF NOT EXISTS ix_web_audit_ts ON web_audit(ts);
 """
 
 
@@ -814,11 +825,12 @@ def list_runs(con, queue: str | None = None, status: str | None = None, job: str
     return [dict(r) for r in con.execute(sql, (*args, limit))]
 
 
-def get_logs(con, run_id: int, after_id: int = 0, output: bool = True) -> list[dict]:
-    """Log lines of a run after `after_id`; `output=False` leaves out the job's own output (level OUT)."""
+def get_logs(con, run_id: int, after_id: int = 0, output: bool = True, limit: int | None = None) -> list[dict]:
+    """Log lines of a run after `after_id`; `output=False` leaves out the job's own output (level OUT);
+    `limit` caps the lines read (the web pages through a long log instead of loading all of it per poll)."""
     return [dict(r) for r in con.execute(
         "SELECT id, ts, level, message FROM run_log WHERE run_id=? AND id>?" + ("" if output else " AND level<>'OUT'")
-        + " ORDER BY id", (run_id, after_id))]
+        + " ORDER BY id LIMIT ?", (run_id, after_id, -1 if limit is None else limit))]
 
 
 # ---------------------------------------------------------------------------
@@ -860,22 +872,35 @@ def web_role(con, email: str) -> str:
     return row["role"] if row else "viewer"
 
 
+AUDIT_TARGET_MAX = 200  # a target comes from the URL (job name): kept to this many characters
+
+
+def _audit_target(target) -> str:
+    return str(target)[:AUDIT_TARGET_MAX]
+
+
 def _web_audit(con, email: str, action: str, target, result: str) -> None:
     con.execute("INSERT INTO web_audit(ts, email, action, target, result) VALUES(?,?,?,?,?)",
-                (now_str(), email, action, str(target), result))
+                (now_str(), email, action, _audit_target(target), result))
 
 
 DENIED_AUDIT_EVERY = 60  # the same denial (email, target, reason) is written at most once per this many seconds
+DENIED_AUDIT_MAX = 10  # and one email gets at most this many denied rows per DENIED_AUDIT_EVERY, whatever the target
 
 
 def _denial_recent(con, email: str, target, result: str) -> bool:
-    return con.execute("SELECT 1 FROM web_audit WHERE action='denied' AND email=? AND target=? AND result=? AND ts>=?",
-                       (email, str(target), result, add_seconds(now_str(), -DENIED_AUDIT_EVERY))).fetchone() is not None
+    """True when this denial need not be written: an identical one is recent, or this email already has
+    DENIED_AUDIT_MAX denials in the window (a script trying new job names or run ids)."""
+    since = add_seconds(now_str(), -DENIED_AUDIT_EVERY)
+    rows = [(r["target"], r["result"]) for r in con.execute(
+        "SELECT target, result FROM web_audit WHERE email=? AND action='denied' AND ts>=? LIMIT ?",
+        (email, since, DENIED_AUDIT_MAX))]
+    return len(rows) >= DENIED_AUDIT_MAX or (_audit_target(target), result) in rows
 
 
 def _audit_denied(con, email: str, target, result: str) -> None:
-    """Audit a refusal, but not again while an identical one is recent: a script repeating a forbidden request
-    must not grow web_audit without bound. Caller holds the transaction."""
+    """Audit a refusal unless _denial_recent: a script repeating forbidden requests must not grow web_audit
+    without bound. Caller holds the transaction."""
     if not _denial_recent(con, email, target, result):
         _web_audit(con, email, "denied", target, result)
 
@@ -892,12 +917,12 @@ def _require_operator(con, email: str, target, what: str) -> None:
     raise PermissionDenied(reason)
 
 
-def web_logs(con, run_id: int, role: str, after_id: int = 0) -> tuple[list[dict], bool]:
+def web_logs(con, run_id: int, role: str, after_id: int = 0, limit: int | None = None) -> tuple[list[dict], bool]:
     """Log lines a web user may read, and whether the job's output was left out. An operator reads everything;
     anyone else (viewer, --no-auth) reads Orch's own lines but not the job's output, which can hold customer data
     such as sql result rows (owner decision 2026-11-28, like the videos and the live view)."""
     show = role == "operator"
-    return get_logs(con, run_id, after_id, output=show), not show
+    return get_logs(con, run_id, after_id, output=show, limit=limit), not show
 
 
 AUDIT_DAYS_DEFAULT = 365
@@ -908,8 +933,8 @@ def audit_days() -> int:
     raw = os.environ.get("ORCH_AUDIT_DAYS", "").strip()
     if not raw:
         return AUDIT_DAYS_DEFAULT
-    if not raw.isdigit() or int(raw) < 1:
-        raise OrchError(f"ORCH_AUDIT_DAYS must be a whole number of days >= 1, got {raw!r}")
+    if not re.fullmatch(r"[0-9]{1,6}", raw) or int(raw) < 1:
+        raise OrchError(f"ORCH_AUDIT_DAYS must be a whole number of days >= 1, got {raw[:20]!r}")
     return int(raw)
 
 
@@ -1425,11 +1450,6 @@ def fire_startup(con, queue: str) -> list[int]:
     return ids
 
 
-def prune_all(con, run_days: int, audit_keep_days: int) -> tuple[int, int]:
-    """`prune` CLI verb: old finished runs and old web audit rows. Returns (runs, audit rows) deleted."""
-    return prune(con, run_days), prune_web_audit(con, audit_keep_days)
-
-
 def prune(con, days: int = PRUNE_DEFAULT_DAYS) -> int:
     """Delete finished runs (and their logs) older than `days`. Returns runs deleted."""
     if days < 0:
@@ -1889,6 +1909,7 @@ class _Ffmpeg:
             except OSError as e:
                 # outside the job it would outlive a dead helper (the live view has no -t): do not run it at all
                 kill_tree(self.proc.pid, self.proc)
+                self.proc.stdin.close()
                 raise OSError(f"ffmpeg not started: cannot put it in a kill-on-close Job Object ({e})") from e
 
     @property
@@ -2006,21 +2027,21 @@ def live_command(ffmpeg: str, path: str) -> list[str]:
 
 
 def screen_watch(con, queue: str, email: str) -> dict:
-    """An operator looks at the live view of `queue`: keep it on for LIVE_WATCH_SEC more. Audited per viewing,
-    not per frame: when the queue's watch had expired (a new viewing), or when this operator has no `screen`
-    row for the queue in the last LIVE_WATCH_SEC (someone else's watch was on; while the two overlap, the
-    joiner gets a row about every LIVE_WATCH_SEC). A viewer's request is denied and audited."""
+    """An operator looks at the live view of `queue`: keep it on for LIVE_WATCH_SEC more. Audited once per
+    viewing, not per frame: each operator's own watch is kept in screen_watcher, and a `screen` row is written
+    when it starts (no watch of this operator, or it had expired). A viewer's request is denied and audited."""
     _require_operator(con, email, queue, "screen")
     with tx(con):
         now = now_str()
         row = con.execute("SELECT watch_until FROM screen_helper WHERE queue=?", (queue,)).fetchone()
         if row is not None:
-            expired = not row["watch_until"] or row["watch_until"] <= now
-            seen = con.execute("SELECT 1 FROM web_audit WHERE action='screen' AND email=? AND target=? AND ts>=?",
-                               (email, queue, add_seconds(now, -LIVE_WATCH_SEC))).fetchone()
-            if expired or seen is None:
+            con.execute("DELETE FROM screen_watcher WHERE until<=?", (now,))  # ended viewings
+            until = add_seconds(now, LIVE_WATCH_SEC)
+            if con.execute("UPDATE screen_watcher SET until=? WHERE queue=? AND email=?",
+                           (until, queue, email)).rowcount == 0:
+                con.execute("INSERT INTO screen_watcher(queue, email, until) VALUES(?,?,?)", (queue, email, until))
                 _web_audit(con, email, "screen", queue, "live view started")
-            con.execute("UPDATE screen_helper SET watch_until=? WHERE queue=?", (add_seconds(now, LIVE_WATCH_SEC), queue))
+            con.execute("UPDATE screen_helper SET watch_until=? WHERE queue=?", (until, queue))
     state = next((s for s in screen_helper_states(con) if s["queue"] == queue), None)
     return {"helper_running": bool(state and state["running"]),
             "job_running": _running_run(con, queue) is not None}
@@ -2711,10 +2732,10 @@ def cmd_stop_engine(args) -> int:
 
 
 def cmd_prune(args) -> int:
-    keep = audit_days()
-    runs, audits = prune_all(connect(), args.days, keep)
-    print(f"pruned {runs} run(s) older than {args.days} day(s)")
-    print(f"pruned {audits} web audit row(s) older than {keep} day(s) (ORCH_AUDIT_DAYS)")
+    con = connect()
+    print(f"pruned {prune(con, args.days)} run(s) older than {args.days} day(s)")
+    keep = audit_days()  # a bad ORCH_AUDIT_DAYS (a web setting) is reported after the runs are pruned
+    print(f"pruned {prune_web_audit(con, keep)} web audit row(s) older than {keep} day(s) (ORCH_AUDIT_DAYS)")
     return 0
 
 

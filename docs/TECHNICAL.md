@@ -109,13 +109,16 @@ Orch เป็นตัวตั้งเวลารันงานแทน Wi
 
 ## 4. Data model
 
-schema อยู่ในตัวแปร `SCHEMA` และถูกสร้างอัตโนมัติเมื่อ `connect()` พบว่า `PRAGMA user_version` น้อยกว่า `SCHEMA_VERSION` (ปัจจุบันคือ 4)
+schema อยู่ในตัวแปร `SCHEMA` และถูกสร้างอัตโนมัติเมื่อ `connect()` พบว่า `PRAGMA user_version` น้อยกว่า `SCHEMA_VERSION` (ปัจจุบันคือ 5)
 
 `init_db` ทำงานใน transaction เดียว: สร้างตารางที่ยังไม่มี (`IF NOT EXISTS`) แล้ว migrate ทีละขั้นแบบตรวจก่อนทำ จึงเรียกซ้ำได้
 และปลอดภัยถ้าหลายโปรเซสเปิด DB เก่าพร้อมกัน
 - v1 → v2: `ALTER TABLE engine_lock ADD COLUMN stop_requested` (ตรวจด้วย `PRAGMA table_info` ก่อน)
 - v2 → v3 (Phase 2): `ALTER TABLE job_def ADD COLUMN remote_run` และสร้างตาราง `web_user`, `web_audit`
 - v3 → v4 (Phase 2B): สร้างตาราง `screen_helper` (`queue`, `host`, `pid`, `heartbeat`, `watch_until`) แถวละหนึ่ง helper ต่อคิว ไม่แก้ตารางเดิม
+- v4 → v5 (หลังรีวิวรอบสอง 2026-11-29): สร้างตาราง `screen_watcher` (`queue`, `email`, `until`) ซึ่งเก็บว่า operator แต่ละคนกำลังดูภาพสดของคิวไหนถึงเมื่อไร
+  และ index `ix_web_audit_who (email, action, ts)` กับ `ix_web_audit_ts (ts)` เพราะ `web_audit` เก็บนาน 1 ปีและถูกค้นทุกครั้งที่ปฏิเสธ ดูภาพสด หรือดูวิดีโอ
+  ไม่แก้ตารางเดิม `orch.py` รุ่นก่อนจึงยังเปิด DB v5 ได้
 
 engine รุ่นเก่า (v1) ยังใช้ DB v2 ได้ เพราะ `acquire_lock` ระบุชื่อคอลัมน์ และคอลัมน์ใหม่มีค่าเริ่มต้นเป็น 0
 ในทำนองเดียวกัน `orch.py` รุ่นก่อน Phase 2 ยังเปิด DB v3 ได้ (มอง `remote_run` และตารางใหม่ข้ามไป) และรุ่นก่อน 2B ก็เปิด DB v4 ได้ (มอง `screen_helper` ข้ามไป) จึงย้อนโค้ดกลับได้โดยไม่ต้อง restore DB
@@ -216,8 +219,10 @@ index: `(queue, status, priority, scheduled_at, id)` สำหรับการ
 ### สั่งงานจากเว็บ (`web_enqueue`, `web_cancel`)
 ทั้งสองตัวตรวจกฎและเขียน `web_audit` ใน transaction เดียวกัน คำสั่งที่ถูกปฏิเสธจะบันทึก `denied` แล้ว raise `OrchError`
 - ทุกฟังก์ชันของเว็บ (`web_enqueue`, `web_cancel`, `screen_watch`, `web_video`) เริ่มด้วย `_require_operator` ซึ่งตรวจ role ด้วยการ**อ่าน**ก่อน
-  ถ้าไม่ใช่ operator จะ raise `PermissionDenied` และบันทึก `denied` แต่การปฏิเสธแบบเดียวกัน (อีเมล + เป้าหมาย + ข้อความเดียวกัน)
-  ภายใน `DENIED_AUDIT_EVERY` = 60 วินาทีจะไม่เขียนซ้ำ viewer ที่ยิง request ถี่ๆ จึงไม่ทำให้ `web_audit` โตไม่หยุด และไม่ได้ write lock ของ DB ทุก request
+  ถ้าไม่ใช่ operator จะ raise `PermissionDenied` และบันทึก `denied` แต่ไม่เขียนซ้ำถ้า (1) มีการปฏิเสธแบบเดียวกัน (อีเมล + เป้าหมาย + ข้อความเดียวกัน)
+  ภายใน `DENIED_AUDIT_EVERY` = 60 วินาทีแล้ว หรือ (2) อีเมลนี้มีแถว `denied` ครบ `DENIED_AUDIT_MAX` = 10 แถวในช่วงนั้นแล้ว ไม่ว่าเป้าหมายจะเป็นอะไร
+  ข้อ 2 เพิ่มหลังรีวิวรอบสอง (2026-11-29) เพราะ script ที่เปลี่ยนชื่อ Job หรือเลข run ทุกครั้งผ่านข้อ 1 ได้ เป้าหมายทุกแถวตัดเหลือ `AUDIT_TARGET_MAX` = 200 ตัวอักษร
+  viewer ที่ยิง request ถี่ๆ จึงไม่ทำให้ `web_audit` โตไม่หยุด และไม่ได้ write lock ของ DB ทุก request
 - error ที่มี type: `NotFound` (ไม่มี job/run/ไฟล์) และ `PermissionDenied` เป็น subclass ของ `OrchError` (CLI ยัง exit 2 เหมือนเดิม)
   เว็บแปลงเป็น 404 / 403 ตาม type ส่วน `OrchError` อื่นเป็น 400 ไม่ได้ดูจากข้อความ ชื่อ job ที่มีคำว่า "not found" จึงไม่ทำให้ได้ 404 ผิด
 - `web_enqueue(con, name, email)`: ต้องเป็น `operator` และงานต้อง `remote_run=1` และ `enabled=1` จากนั้นเข้าคิวด้วย trigger `web` (ข้าม dedup)
@@ -298,9 +303,9 @@ helper เป็นโปรเซสแยกที่รันใน session �
   หรือไฟล์ของ run ที่ถูก prune แล้ว และลบไฟล์ `.rec.mp4` ที่เก่ากว่ากำหนดเดียวกันด้วย เว้นแต่ run ของไฟล์นั้นยัง `Running`
 - **ภาพสด (F5):** เว็บ (B4) เรียก `screen_watch(con, queue, email)` ทุกครั้งที่หน้าเว็บขอภาพ ฟังก์ชันนี้รับเฉพาะ operator
   (viewer ได้ `OrchError` และมีแถว `denied` ใน `web_audit`) และตั้ง `screen_helper.watch_until = now + LIVE_WATCH_SEC`
-  แถว `web_audit` action `screen` ไม่ได้ถูกบันทึกทุกเฟรม แต่บันทึกเมื่อ (1) เริ่มดูรอบใหม่ (`watch_until` ของคิวว่างหรือหมดอายุแล้ว) หรือ
-  (2) operator คนนี้ยังไม่มีแถว `screen` ของคิวนี้ใน `LIVE_WATCH_SEC` ล่าสุด ข้อ 2 ทำให้คนที่สองที่เข้ามาดูระหว่างที่คนแรกดูอยู่ถูกบันทึกด้วย
-  ไม่มีตารางเก็บสถานะต่อคน จึงมีผลข้างเคียงคือระหว่างที่ดูพร้อมกัน คนที่เข้ามาทีหลังจะมีแถวเพิ่มประมาณทุก `LIVE_WATCH_SEC`
+  แถว `web_audit` action `screen` ไม่ได้ถูกบันทึกทุกเฟรม แต่บันทึกครั้งเดียวต่อการดูหนึ่งรอบของ operator แต่ละคน: ตาราง `screen_watcher`
+  เก็บ `until` ของแต่ละคน (`now + LIVE_WATCH_SEC` ทุกครั้งที่ขอภาพ) ถ้าคนนี้ยังไม่มีแถว หรือแถวหมดอายุแล้ว (ปิดภาพไปนานกว่า 30 วินาที) จึงเป็นการดูรอบใหม่และบันทึกหนึ่งแถว
+  แถวที่หมดอายุถูกลบทุกครั้งที่มีคนขอภาพ (รุ่นก่อนหน้าดูจากแถว `screen` ใน 30 วินาทีล่าสุด ซึ่งทำให้คนที่ดูต่อเนื่องได้แถวใหม่ทุก 30 วินาที แก้ 2026-11-29)
   ถ้าคิวไม่มีแถว helper จะไม่เขียนอะไรเลย และคืนค่า `{helper_running, job_running}` ให้เว็บใช้บอกสถานะ
 - `LiveView.tick()` เปิด ffmpeg (`live_command`: gdigrab 0.5 fps, ย่อเป็นกว้าง 1280 px, `-update 1 -atomic_writing 1`) เขียนไปที่ `screen/<queue>.jpg`
   เฉพาะตอนที่ `watch_until > now` **และ**คิวมี run ที่ `Running` อยู่ ถ้าเงื่อนไขข้อใดข้อหนึ่งไม่เป็นจริงแล้ว จะหยุด ffmpeg ด้วย `q` และลบภาพ
@@ -450,9 +455,9 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 - `AccessVerifier`: รับเฉพาะ `RS256`, ตรวจลายเซ็น PKCS#1 v1.5 + SHA-256 ด้วย `pow(sig, e, n)` แล้วเทียบทั้งก้อนด้วย `hmac.compare_digest`,
   `aud` ต้องมี `ORCH_WEB_AUD`, `iss` = `https://<team>`, `exp`/`nbf` เผื่อเวลาคลาด `CLOCK_SKEW` = 60 วินาที, ต้องมี `email`, token ไม่เกิน `MAX_TOKEN` = 8 KB
 - key ของทีมดึงจาก `https://<team>/cdn-cgi/access/certs` เก็บไว้ `KEYS_TTL` = 1 ชั่วโมง และเจอ `kid` ที่ไม่รู้จักจะดึงใหม่ได้ไม่ถี่กว่า `KEYS_MIN_REFETCH` = 60 วินาที
-  ถ้ายังไม่เคยดึงได้เลยตอบ 503 (ครั้งแรกนี้ทุก request รอผลการดึงใน lock เพราะยังไม่มี key ให้ใช้)
-  ส่วนการดึงใหม่หลังจากนั้นทำ**นอก lock** และลองได้ครั้งเดียวต่อ `KEYS_MIN_REFETCH` ไม่ว่าจะสำเร็จหรือล้มเหลว ระหว่างที่ดึงหรือดึงไม่สำเร็จ
-  request อื่นใช้ key เดิมต่อ ถ้า Cloudflare มีปัญหา เว็บจึงไม่ค้างรอ timeout 10 วินาทีทุก request (แก้หลังรีวิว Phase 2 เมื่อ 2026-11-28)
+  ทุกการดึง (รวมครั้งแรก) ทำ**นอก lock** และลองได้ครั้งเดียวต่อ `KEYS_MIN_REFETCH` ไม่ว่าจะสำเร็จหรือล้มเหลว ระหว่างที่ดึงหรือดึงไม่สำเร็จ
+  request อื่นใช้ key เดิมต่อ ถ้ายังไม่มี key เลย (ครั้งแรกกำลังดึงอยู่ หรือล้มเหลวไม่ถึง 1 นาที) ตอบ 503 ทันทีโดยไม่รอ
+  ถ้า Cloudflare มีปัญหา เว็บจึงไม่ค้างรอ timeout 10 วินาทีทุก request และ thread ไม่กองกัน (แก้ 2026-11-28 และครั้งแรกแก้ 2026-11-29)
 - role มาจาก `web_role(email)` ส่วนการตรวจว่าเป็น operator และการบันทึก `denied` ทำใน `orch.py` (`_require_operator`) เว็บแปลง error ตาม type (`PermissionDenied` → 403, `NotFound` → 404, อื่น ๆ → 400)
 - GET `/`, `/app.js`, `/app.css`, `/api/state`, `/api/runs/<id>/logs?after=<log_id>` (สูงสุด `MAX_LOG_LINES` = 500 บรรทัด, `more` บอกว่ายังมีต่อ)
 - POST `/api/jobs/<name>/run`, `/api/runs/<id>/cancel`: body ไม่เกิน `MAX_BODY` = 4 KB, ต้องมี `X-Orch-Request: 1` และ `Origin` (ถ้ามี) ต้องตรงกับ `Host` แล้วจึงตรวจ role
@@ -461,8 +466,8 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
   `Cross-Origin-Resource-Policy: same-origin` (เว็บอื่นฝังวิดีโอหรือภาพไม่ได้) และหน้าเว็บแสดงข้อมูลด้วย `textContent` เท่านั้น
 - **หน้าจอและวิดีโอ (2B, B4):** ใช้ได้เฉพาะ operator ในโหมด `access` ส่วนโหมด `local` ตอบ 403 ก่อนถึง `orch.py`
   - `/api/state` ของ operator มี `screen: [{queue, helper_running, live}]` และ `videos: [<n>...]` ในแต่ละ run (จาก `kept_videos()`) ส่วน viewer จะไม่มีสองค่านี้เลย
-  - GET `/api/screen/<queue>`: ต้องมี `X-Orch-Request: 1` เพราะ request นี้เปิดการจับภาพ (`<img>` จากเว็บอื่นส่ง header นี้ไม่ได้) และคิวต้องมี Job หรือ helper อยู่ (ไม่อย่างนั้น 404)
-    จากนั้นเรียก `screen_watch` (viewer → 403 + `denied`) ถ้า `screen/<queue>.jpg` อายุไม่เกิน `LIVE_FRESH_SEC` = 10 วินาที ส่งเป็น `image/jpeg`
+  - GET `/api/screen/<queue>`: ต้องมี `X-Orch-Request: 1` เพราะ request นี้เปิดการจับภาพ (`<img>` จากเว็บอื่นส่ง header นี้ไม่ได้) จากนั้นเรียก `screen_watch` ก่อน (viewer → 403 + `denied` ทุกชื่อคิว จึงเดาไม่ได้ว่าคิวไหนมีอยู่)
+    แล้วคิวต้องมี Job หรือ helper อยู่ (ไม่อย่างนั้น 404) ถ้า `screen/<queue>.jpg` อายุไม่เกิน `LIVE_FRESH_SEC` = 10 วินาที ส่งเป็น `image/jpeg`
     ถ้าไม่มี ตอบ 204 พร้อม header `X-Orch-Screen` = `no-helper` / `no-job` / `waiting`
   - GET `/api/runs/<id>/video?n=<n>`: `web_video` ตรวจ operator (viewer → 403 + `denied`) และสร้าง path `videos/run-<id>-<n>.mp4` เอง (`<id>`/`<n>` ต้องเป็นตัวเลข จึงไม่มี path traversal)
     ไฟล์ `.rec.mp4` ที่ยังไม่ได้ตัดสินจะไม่ถูกส่ง (404) audit `video` บันทึกครั้งแรกที่แต่ละอีเมลขอแต่ละไฟล์ (เครื่องเล่นส่ง Range หลายครั้งต่อการดูหนึ่งครั้ง)
@@ -486,7 +491,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 - **ระยะเวลาเก็บ `web_audit`:** `orch.audit_days()` อ่าน `ORCH_AUDIT_DAYS` (จำนวนเต็ม ≥ 1, ค่าเริ่มต้น `AUDIT_DAYS_DEFAULT` = 365)
   `serve()` ตรวจค่านี้ก่อนเริ่ม (ผิด = exit 2) แล้วเปิด thread `audit-pruner` ที่เรียก `orch.prune_web_audit` ตอนเริ่มและทุก `AUDIT_PRUNE_EVERY` = 1 ชั่วโมง
   เป็นงานของเว็บไม่ใช่ engine เพราะมีแค่เว็บที่เขียน `web_audit` ค่าที่ผิดจึงหยุดแค่เว็บ ไม่ทำให้คิวหยุดรันงาน
-  `orch.py prune` เรียก `prune_all` ซึ่งลบทั้ง run เก่าและ audit เก่า
+  `orch.py prune` ลบ run เก่าก่อนแล้วจึงลบ audit เก่า ค่า `ORCH_AUDIT_DAYS` ที่ผิดทำให้ exit 2 หลังจากลบ run แล้ว (ไม่ขวางการลบ run)
   - กติกาเดิมทั้งหมด: ไม่มี inline script/style (CSP `default-src 'self'`), ไม่ใช้ `innerHTML` (ไอคอนสร้างด้วย `createElementNS`, ข้อมูลทุกค่าใส่เป็นข้อความ),
     ไม่มีฟอนต์หรือไฟล์จากที่อื่น ส่วน `fill()` กรอง null และ array แบบเดียวกับ `h()` เพราะ `replaceChildren` จะแสดงเป็นข้อความ "null"
 - log: `logs/web.log` ข้าง DB บรรทัดละ IP, method, path (ไม่มี query string), status, อีเมล ไม่บันทึก header หรือ cookie
@@ -542,8 +547,10 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
    เพื่อให้ไฟล์ข้างในสืบทอดอย่างเดียว เหตุผล: โฟลเดอร์ใหม่ใต้ `C:\` สืบทอด `Authenticated Users: Modify` มา ทำให้ผู้ใช้ทั่วไปแก้ `orch.py`
    หรือเพิ่มงานใน `orch.db` ให้ engine แบบ boot รันในนาม SYSTEM ได้ (privilege escalation) ผลข้างเคียงคือผู้ใช้ที่ไม่มีสิทธิ์เขียนเปิด DB ไม่ได้
    (SQLite WAL ต้องเขียนไฟล์ `-shm` แม้แค่อ่าน) `uninstall` ไม่คืนสิทธิ์เดิม ทดสอบใน `test_11_install.test_install_acl`
-   จากนั้น `Set-PrivateAcl` สร้าง `videos` และ `screen` แล้วตัดสิทธิ์อ่านของ Users ออก (เหลือ SYSTEM, Administrators = F, writers = M)
-   เพราะวิดีโอและภาพสดอาจมีข้อมูลลูกค้า และต้องดูผ่านเว็บที่ตรวจสิทธิ์และบันทึก audit เท่านั้น ต้องรันทุกครั้งหลัง `Set-InstallAcl`
+   จากนั้น `Set-PrivateAcl` สร้าง `videos`, `screen`, `logs` และ `backup` แล้วตัดสิทธิ์อ่านของ Users ออก (เหลือ SYSTEM, Administrators = F, writers = M)
+   เพราะวิดีโอและภาพสดอาจมีข้อมูลลูกค้า และต้องดูผ่านเว็บที่ตรวจสิทธิ์และบันทึก audit เท่านั้น ส่วน `logs\web.log` มีอีเมลของผู้ใช้เว็บ
+   และ `backup` มีสำเนา `orch.db` ทั้งก้อน (`logs`/`backup` เพิ่ม 2026-11-29 ถ้าตั้ง `tools\backup_db.py` ให้เก็บที่อื่น ต้องตั้งสิทธิ์โฟลเดอร์นั้นเอง)
+   `orch.db` เองยังอ่านได้โดย Users เพราะสืบทอดจากโฟลเดอร์ติดตั้ง (ดู security-check §8 ข้อ 6) ต้องรันทุกครั้งหลัง `Set-InstallAcl`
    เพราะ `/reset /T` ทำให้โฟลเดอร์ลูกกลับไปสืบทอดสิทธิ์ ทดสอบใน `test_11_install.test_private_acl_for_videos_and_screen`
 5. `init` ซึ่งสร้าง DB ใหม่หรือ migrate schema เดิม
 6. `install-startup --apply` ซึ่งใช้ `-Force` จึงแทนที่ task เดิมและ task กลับเป็น enabled จากนั้น `Start-ScheduledTask`
@@ -605,6 +612,8 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `VIDEO_EXPIRE_EVERY` | 3600 s | ความถี่ของการลบวิดีโอตามอายุ |
 | `LIVE_WATCH_SEC` | 30 s | คำขอภาพสดแต่ละครั้งเปิดภาพสดไว้นานเท่านี้ |
 | `DENIED_AUDIT_EVERY` | 60 s | การปฏิเสธแบบเดียวกัน (อีเมล + เป้าหมาย + ข้อความ) บันทึกใน `web_audit` ได้ไม่เกินหนึ่งแถวต่อช่วงนี้ |
+| `DENIED_AUDIT_MAX` | 10 | จำนวนแถว `denied` สูงสุดของอีเมลหนึ่งต่อ `DENIED_AUDIT_EVERY` ไม่ว่าเป้าหมายจะเป็นอะไร |
+| `AUDIT_TARGET_MAX` | 200 ตัวอักษร | ความยาวสูงสุดของ `web_audit.target` (มาจาก URL เช่นชื่อ Job) |
 | `AUDIT_DAYS_DEFAULT` / `AUDIT_PRUNE_EVERY` (เว็บ) | 365 วัน / 3600 s | อายุของแถวใน `web_audit` ถ้าไม่ได้ตั้ง `ORCH_AUDIT_DAYS` / ความถี่ที่เว็บลบแถวเก่า |
 | `LIVE_RETRY_SEC` | 30 s | เวลารอก่อนเปิด ffmpeg ของภาพสดใหม่ หลังจากมันจบเอง |
 | `LIVE_FPS` / `LIVE_WIDTH` | 0.5 / 1280 px | ภาพสดอัปเดตทุก 2 วินาที / ความกว้างของภาพ |
@@ -646,7 +655,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `test_14_web_access` | Phase 2: migrate v2 → v3, `remote_run`, บทบาทเว็บ, กฎของ `web_enqueue`/`web_cancel` และ audit, CLI `web-user` |
 | `test_15_web` | Phase 2 S2: เว็บโหมด `local` ผ่าน HTTP จริง (port สุ่ม): หน้าเว็บ + security header, `/api/state` ไม่ส่ง params, log + ขีดจำกัด 500 บรรทัด, input ผิดได้ 400/404, ทุก POST ได้ 403 โดยไม่มีอะไรเปลี่ยน, `orch.py web` ไม่ยอมเริ่มถ้าไม่ได้ตั้งค่า |
 | `test_16_web_auth` | Phase 2 S3: ตรวจ JWT ด้วย RSA key ทดสอบ (สร้างใน test): ไม่มี token / ลายเซ็นปลอม / แก้ payload / alg อื่น / aud, iss ผิด / หมดอายุ / ไม่มี email ต้องได้ 401, cache และการดึง key ใหม่, header อีเมลอย่างเดียวไม่ผ่าน, viewer สั่งไม่ได้ (403 + audit), operator สั่งรันและยกเลิกได้, CSRF |
-| `test_17_screen` | Phase 2B B1: migrate v3 → v4, หา ffmpeg (`ORCH_FFMPEG` / PATH), ปฏิเสธ session 0, helper หนึ่งตัวต่อคิว (ยึดแถวที่ stale หรือ pid ตายแล้ว), CLI `screen` exit 2 / 3, heartbeat และหยุดด้วย CTRL_BREAK, `WinJob(kill_on_close=True)` ฆ่าลูกเมื่อเจ้าของตาย ส่วนค่าเริ่มต้นไม่ฆ่า · B2 (ใช้ ffmpeg ปลอม: สคริปต์ Python ที่เปิดผ่าน `.bat` บันทึก pid/argv และจบเมื่อได้ `q`): run ที่ Failed/Dead มีไฟล์และ log `screen recording kept`, Succeeded/Cancelled/กลับเป็น Pending ไม่มีไฟล์, ffmpeg ถูกหยุดด้วย `q`, helper ที่ถูก kill ทำให้ ffmpeg ตายตาม และ helper ตัวถัดไปตัดสินไฟล์ที่ค้าง, helper ที่เริ่มใหม่อัดส่วนที่ 2, ดิสก์เต็มได้ WARN ครั้งเดียว, ffmpeg ที่จบเองไม่ถูกเปิดซ้ำ, ลบไฟล์ตามอายุและของ run ที่ถูก prune, engine จริง: run ที่ Dead มีวิดีโอ ส่วน run ที่ Succeeded ไม่มี · B3: `screen_watch` ต่ออายุ 30 วินาที และมี audit `screen` หนึ่งแถวต่อการดูหนึ่งรอบ, viewer ถูกปฏิเสธและมี audit `denied`, คิวที่ไม่มี helper ไม่ถูกเขียน, ภาพสดเปิดเฉพาะตอนที่มีคนดูและมีงานรัน, ปิดทันทีเมื่องานจบ และปิดภายในประมาณ 2 วินาทีหลัง `watch_until` หมด (ภาพถูกลบ), ภาพที่ค้างถูกลบ, ffmpeg ที่จบเองรอก่อนเปิดใหม่, helper จริงเปิดภาพสดและหยุด ffmpeg พร้อมลบภาพตอนหยุด |
+| `test_17_screen` | Phase 2B B1: migrate v3 → v4 และ v4 → v5 (ตาราง `screen_watcher`, index ของ `web_audit` ที่ query ใช้จริง), หา ffmpeg (`ORCH_FFMPEG` / PATH), ปฏิเสธ session 0, helper หนึ่งตัวต่อคิว (ยึดแถวที่ stale หรือ pid ตายแล้ว), CLI `screen` exit 2 / 3, heartbeat และหยุดด้วย CTRL_BREAK, `WinJob(kill_on_close=True)` ฆ่าลูกเมื่อเจ้าของตาย ส่วนค่าเริ่มต้นไม่ฆ่า · B2 (ใช้ ffmpeg ปลอม: สคริปต์ Python ที่เปิดผ่าน `.bat` บันทึก pid/argv และจบเมื่อได้ `q`): run ที่ Failed/Dead มีไฟล์และ log `screen recording kept`, Succeeded/Cancelled/กลับเป็น Pending ไม่มีไฟล์, ffmpeg ถูกหยุดด้วย `q`, helper ที่ถูก kill ทำให้ ffmpeg ตายตาม และ helper ตัวถัดไปตัดสินไฟล์ที่ค้าง, helper ที่เริ่มใหม่อัดส่วนที่ 2, ดิสก์เต็มได้ WARN ครั้งเดียว, ffmpeg ที่จบเองไม่ถูกเปิดซ้ำ, ลบไฟล์ตามอายุและของ run ที่ถูก prune, engine จริง: run ที่ Dead มีวิดีโอ ส่วน run ที่ Succeeded ไม่มี · B3: `screen_watch` ต่ออายุ 30 วินาที และมี audit `screen` หนึ่งแถวต่อการดูหนึ่งรอบของแต่ละคน (ดูต่อเนื่องนานกว่า 30 วินาทีก็ยังแถวเดียว), viewer ถูกปฏิเสธและมี audit `denied`, คิวที่ไม่มี helper ไม่ถูกเขียน, ภาพสดเปิดเฉพาะตอนที่มีคนดูและมีงานรัน, ปิดทันทีเมื่องานจบ และปิดภายในประมาณ 2 วินาทีหลัง `watch_until` หมด (ภาพถูกลบ), ภาพที่ค้างถูกลบ, ffmpeg ที่จบเองรอก่อนเปิดใหม่, helper จริงเปิดภาพสดและหยุด ffmpeg พร้อมลบภาพตอนหยุด |
 | `test_11_install` (เพิ่มใน B4b) | สคริปต์ของ `--screen` (logon, ไม่มี SYSTEM, `screen --queue`), CLI `--screen` ปฏิเสธ `--trigger boot` และ `--web`, `setup.ps1` / `uninstall.ps1` ยังเรียก `--screen` / `Orch Screen` และยังเป็น UTF-8 BOM + CRLF ที่ parse ผ่าน |
 | `test_18_web_screen` | Phase 2B B4: ผ่าน HTTP จริง (โหมด access ใช้ JWT ทดสอบ และโหมด `--no-auth`): ภาพสดตอบ 204 พร้อม `no-job`/`waiting`/`no-helper` หรือ 200 `image/jpeg` เมื่อภาพสด, ภาพเก่ากว่า 10 วินาทีได้ 204, audit `screen` หนึ่งแถว, viewer / ไม่มี header / ไม่ล็อกอิน / คิวที่ไม่มี / `--no-auth` ถูกปฏิเสธโดยไม่เปิดการจับภาพ, วิดีโอทั้งไฟล์ (200) และ Range หลายแบบ (206 ตรงช่วง), 416, หลายช่วงได้ทั้งไฟล์, audit `video` หนึ่งแถวต่อไฟล์, viewer 403 + `denied`, ไม่มีไฟล์ / `.rec.mp4` ได้ 404, `/api/state` ของ viewer ไม่มี `screen`/`videos`, CSP มี `img-src 'self' blob:` |
 

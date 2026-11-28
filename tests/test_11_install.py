@@ -202,21 +202,26 @@ class TestSetupScripts(DBTestCase):
             f.write("y")
 
     def test_private_acl_for_videos_and_screen(self):
-        # videos\ and screen\ may show customer data: only SYSTEM, Administrators and the writers (the logon
-        # engine's user, whose screen helper writes them); plain Users must not even read them
+        # videos\ and screen\ may show customer data, logs\ operator e-mails, backup\ copies of orch.db: only SYSTEM,
+        # Administrators and the writers (the logon engine's user, whose engine and screen helper write them);
+        # plain Users must not even read them
         d = os.path.join(self.tmp, "inst")
         os.makedirs(os.path.join(d, "videos"))
         with open(os.path.join(d, "videos", "run-1-1.mp4"), "w") as f:
             f.write("x")
         script = os.path.join(ROOT, "setup.ps1")
-        paths = [d, os.path.join(d, "videos"), os.path.join(d, "videos", "run-1-1.mp4"), os.path.join(d, "screen")]
+        os.makedirs(os.path.join(d, "logs"))
+        with open(os.path.join(d, "logs", "web.log"), "w") as f:
+            f.write("x")
+        paths = [d, os.path.join(d, "videos"), os.path.join(d, "videos", "run-1-1.mp4"), os.path.join(d, "screen"),
+                 os.path.join(d, "logs"), os.path.join(d, "logs", "web.log"), os.path.join(d, "backup")]
         ps = ("$ErrorActionPreference = 'Stop'; $e = $null; "
               f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{script}', [ref]$null, [ref]$e); "
               "foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) "
               "{ if ('Invoke-Exe', 'Set-InstallAcl', 'Set-PrivateAcl' -contains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) } }; "
               "$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name; "
               f"Set-InstallAcl '{d}' @($me); "
-              f"foreach ($sub in 'videos', 'screen') {{ Set-PrivateAcl (Join-Path '{d}' $sub) @($me) }}; "
+              f"foreach ($sub in 'videos', 'screen', 'logs', 'backup') {{ Set-PrivateAcl (Join-Path '{d}' $sub) @($me) }}; "
               "foreach ($p in @(" + ", ".join(f"'{p}'" for p in paths) + ")) { "
               "(Get-Acl $p).Access | ForEach-Object { '{0}|{1}|{2}' -f $p, $_.IdentityReference.Translate("
               "[Security.Principal.SecurityIdentifier]).Value, $_.FileSystemRights } }; "
