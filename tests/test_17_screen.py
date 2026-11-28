@@ -263,8 +263,10 @@ class TestVideoFiles(VideoCase):
         cmd = orch.video_command("ffmpeg.exe", r"C:\v\run-1-1.rec.mp4", orch.video_seconds(600))
         self.assertEqual(cmd[0], "ffmpeg.exe")
         self.assertEqual(cmd[-1], r"C:\v\run-1-1.rec.mp4")
+        # the options that keep a killed recording playable (checked with a real ffmpeg 9.1, design 9.12)
         for a, b in (("-f", "gdigrab"), ("-i", "desktop"), ("-t", "660"), ("-framerate", "5"),
-                     ("-movflags", "+frag_keyframe+empty_moov"), ("-pix_fmt", "yuv420p")):
+                     ("-tune", "zerolatency"), ("-g", "50"), ("-frag_duration", "1000000"), ("-flush_packets", "1"),
+                     ("-movflags", "+empty_moov+default_base_moof"), ("-pix_fmt", "yuv420p")):
             self.assertEqual(cmd[cmd.index(a) + 1], b)
         self.assertEqual(orch.video_seconds(0), orch.VIDEO_NO_TIMEOUT_SEC + 60)  # timeout 0 = unlimited: capped
         self.assertEqual(orch.video_seconds(None), orch.VIDEO_NO_TIMEOUT_SEC + 60)

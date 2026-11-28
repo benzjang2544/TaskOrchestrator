@@ -208,6 +208,18 @@ CREATE TABLE IF NOT EXISTS screen_helper (
 - เพิ่ม `-vf crop=trunc(iw/2)*2:trunc(ih/2)*2` เพราะ libx264 กับ yuv420p ไม่รับขนาดภาพที่เป็นเลขคี่ และส่ง stderr ของ ffmpeg ไปที่ `logs/ffmpeg-<queue>.log`
 - ระยะเก็บวิดีโอตั้งด้วย environment variable `ORCH_VIDEO_DAYS` (จำนวนเต็ม ≥ 1) ถ้าค่าผิด helper จะไม่เริ่ม (exit 2)
 
+**แก้ข้อ 1 หลังลองกับ ffmpeg จริง (2026-11-28, ffmpeg 9.1, TEST-PC):** คำสั่งเดิม (`-movflags +frag_keyframe+empty_moov`) ที่ถูก kill
+หลังอัดได้ 5–6 วินาที ได้ไฟล์ 36 bytes ที่เปิดไม่ได้ ("moov atom not found") ซึ่งขัดกับที่ข้อ 1 คาดไว้ สาเหตุมี 3 อย่าง:
+x264 รอ lookahead ประมาณ 8 วินาที, keyframe ห่างกัน 250 frame (50 วินาที) และ ffmpeg เขียนลงดิสก์ทีละ buffer 256 KB
+คำสั่งที่ใช้จริงจึงเพิ่ม `-tune zerolatency -g 50` และเปลี่ยน movflags เป็น
+`-movflags +empty_moov+default_base_moof -frag_duration 1000000 -flush_packets 1` (fragment ทุก 1 วินาที เขียนลงดิสก์ทันที)
+ผลที่วัดได้:
+- ถูก kill ตอน 5 วินาที เปิดได้ 4 วินาที และตอน 20 วินาที เปิดได้ 21 วินาที
+- หยุดด้วย `q` ได้ไฟล์สมบูรณ์
+- ขนาดประมาณ 0.055 MB/s (≈33 MB ต่อ 10 นาที บนจอที่ไม่ค่อยเปลี่ยน)
+- CPU ของ ffmpeg ประมาณ 17% ของ 1 core
+- กดเลื่อนวิดีโอได้ทุก 10 วินาที (`-g 50`)
+
 ### 9.5 F5 ดูหน้าจอสด
 
 1. operator เปิดดูภาพสด → เว็บเรียก `screen_watch(con, queue, email)` ใน `orch.py` ซึ่งตั้ง `watch_until = now + 30s`
@@ -245,6 +257,7 @@ CREATE TABLE IF NOT EXISTS screen_helper (
 - audit `video` บันทึกครั้งแรกที่**แต่ละอีเมล**ขอแต่ละไฟล์ เพื่อให้รู้ครบว่าใครดูไฟล์ไหนบ้าง
 - `orch.py` เพิ่ม `kept_videos` และ `web_video` (ตรวจสิทธิ์ + audit) เว็บจึงไม่มี logic ของตัวเองตามกติกาเดิม
 - ข้อที่ต้องยืนยันกับ ffmpeg จริง (§9.12): ขณะที่เว็บกำลังอ่าน `screen/<queue>.jpg` บน Windows การ rename ทับของ ffmpeg อาจล้มเหลว เว็บจึงเปิดไฟล์อ่านแล้วปิดทันที
+  (ลองแล้ว 2026-11-28: อ่านทุก 20 ms นาน 30 วินาที ffmpeg ไม่ตาย ดู §9.12)
 
 ### 9.7 การติดตั้ง
 
@@ -290,10 +303,16 @@ CREATE TABLE IF NOT EXISTS screen_helper (
 
 ### 9.12 สิ่งที่ต้องยืนยันกับ ffmpeg จริงตอน B2/B3
 
-- `video_command` ทั้งชุด (gdigrab + crop + libx264 + fragmented MP4) รันได้จริง และการส่ง `q` ทาง stdin ทำให้ไฟล์ปิดสมบูรณ์
-- `-atomic_writing` ของ image2 muxer มีใน build ที่ใช้ (ถ้าไม่มี ให้เขียนชื่อไฟล์สลับกันแล้วเปลี่ยนชื่อเอง)
-- fragmented MP4 ที่ถูก kill กลางทางยังเล่นใน Safari ได้
-- CPU ของ gdigrab ที่ 5 fps บนเครื่องที่รัน UiPath ต้องไม่ทำให้ robot ช้าลงจนเห็นได้ (ถ้าช้า ให้ลดเป็น 2 fps)
+ผลการลองกับ ffmpeg 9.1 (Gyan full build จาก winget) บน TEST-PC ที่ล็อกอินอยู่ (session 1) เมื่อ 2026-11-28 โดยเรียกโค้ดของ Orch เอง:
+- ✅ `video_command` ทั้งชุด (gdigrab + crop + libx264 + fragmented MP4) รันได้จริง และการส่ง `q` ทาง stdin ทำให้ไฟล์ปิดสมบูรณ์ (หยุดภายใน 0.5–0.7 วินาที)
+- ✅ `-atomic_writing` ของ image2 muxer มีใน build นี้
+- ✅ ไฟล์ที่ถูก kill กลางทางเปิดได้ (ffprobe) **หลังแก้คำสั่งตาม §9.4** (คำสั่งเดิมเปิดไม่ได้) ยังไม่ได้ลองเล่นใน Safari จริง
+- ✅ เว็บอ่าน `screen/<queue>.jpg` ชนกับตอน rename: ให้อีก thread อ่านทุก 20 ms นาน 30 วินาที ffmpeg ของภาพสดไม่ตาย
+  ได้ 13 เฟรม และไม่มี error ใน log ครั้งที่อ่านไม่สำเร็จ (ก่อนเฟรมแรกและช่วงที่กำลัง rename) เว็บตอบ 204 "รอภาพ" ตามปกติ
+- ✅ end to end: engine `ui` + `orch.py screen` จริง งานที่ Dead มีวิดีโอเปิดได้ (8.2 วินาที) งานที่สำเร็จไม่มีไฟล์
+  ภาพสดขึ้นระหว่างที่มีคนดูและถูกลบหลังงานจบ ไม่มี `ffmpeg.exe` ค้าง
+- ⏳ CPU ของ gdigrab ที่ 5 fps วัดได้ประมาณ 17% ของ 1 core บนเครื่อง dev แต่ยังไม่ได้วัดบนเครื่องที่รัน UiPath (ถ้า robot ช้าลง ให้ลดเป็น 2 fps)
+- ⏳ เล่นวิดีโอและดูภาพสดจากมือถือ (iPhone Safari / Android Chrome) ผ่าน Tunnel จริง และจอ RDP ที่ความกว้างเป็นเลขคี่
 
 ## 10. แผนการสร้าง (2A) แต่ละ slice รันและตรวจได้ก่อนไป slice ถัดไป
 

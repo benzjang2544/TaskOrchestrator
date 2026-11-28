@@ -1744,11 +1744,17 @@ def video_files() -> list[tuple[int, int, bool, str]]:
 
 
 def video_command(ffmpeg: str, path: str, seconds: int) -> list[str]:
+    # Still playable up to about its last second when ffmpeg is killed (helper killed, 'q' ignored), checked
+    # with ffmpeg 9.1 (design 9.12): zerolatency drops x264's ~8 s lookahead, a fragment is cut every second
+    # whatever the keyframes, and -flush_packets writes each one to disk at once (without it a killed file
+    # keeps only whole 256 KB buffers, the first ~6 s gave a 36-byte, unplayable file). A keyframe every
+    # 10 s keeps seeking on a phone usable.
     return [ffmpeg, "-hide_banner", "-nostats", "-loglevel", "error", "-y",
             "-f", "gdigrab", "-framerate", str(VIDEO_FPS), "-i", "desktop", "-t", str(seconds),
             "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",  # libx264 with yuv420p needs an even width and height
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32", "-pix_fmt", "yuv420p",
-            "-movflags", "+frag_keyframe+empty_moov", path]  # fragmented: still playable if ffmpeg is killed
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", str(VIDEO_FPS * 10),
+            "-crf", "32", "-pix_fmt", "yuv420p",
+            "-movflags", "+empty_moov+default_base_moof", "-frag_duration", "1000000", "-flush_packets", "1", path]
 
 
 def video_seconds(timeout_sec: int | None) -> int:

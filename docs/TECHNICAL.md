@@ -274,7 +274,9 @@ helper เป็นโปรเซสแยกที่รันใน session �
 - **เริ่ม:** ปฏิเสธ session 0 และกรณีไม่มี ffmpeg (exit 2) ตรวจ `ORCH_VIDEO_DAYS` (exit 2 ถ้าไม่ใช่จำนวนเต็ม ≥ 1)
   แล้วจองแถวใน `screen_helper` (มี helper ของคิวนี้อยู่แล้ว = exit 3) จากนั้นวนทุก `--poll` วินาทีด้วย connection ของตัวเอง
 - **อัด (F4):** `ScreenRecorder.tick()` หา run ของคิวที่เป็น `Running` ถ้ายังไม่ได้อัด run นั้นจะเปิด ffmpeg
-  (`video_command`: gdigrab 5 fps, libx264, fragmented MP4, `-t` = timeout ของ Job + 60 วินาที และถ้า timeout เป็น 0 ใช้ 4 ชั่วโมง + 60)
+  (`video_command`: gdigrab 5 fps, libx264 `-tune zerolatency -g 50`, fragmented MP4 ที่ตัด fragment ทุก 1 วินาทีพร้อม `-flush_packets 1`,
+  `-t` = timeout ของ Job + 60 วินาที และถ้า timeout เป็น 0 ใช้ 4 ชั่วโมง + 60 ไฟล์ที่ ffmpeg ถูก kill กลางทางจึงยังเปิดได้จนถึงประมาณวินาทีสุดท้าย
+  ลองกับ ffmpeg 9.1 จริงแล้ว ดู design §9.4/§9.12)
   ไปที่ `videos/run-<id>-<n>.rec.mp4` โดย `<n>` = เลขส่วนถัดไปของ run นั้น ffmpeg อยู่ใน `WinJob(kill_on_close=True)`
   ถ้า helper ตายหรือถูก kill ffmpeg ก็ตายตาม ถ้าใส่ ffmpeg ลง Job Object ไม่ได้ จะฆ่า ffmpeg ทิ้งและถือว่าเริ่มไม่สำเร็จ
   (ไม่อย่างนั้น ffmpeg จะรันต่อหลัง helper ตาย และภาพสดไม่มี `-t`) ถ้าดิสก์ว่างน้อยกว่า `VIDEO_MIN_FREE_MB` จะไม่อัดและเขียน WARN ลง log ของ run ครั้งเดียว
