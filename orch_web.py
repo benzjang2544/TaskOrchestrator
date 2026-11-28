@@ -231,6 +231,7 @@ def state(con, email: str, role: str, mode: str) -> dict:
         "active": sorted(active, key=lambda r: r["id"]),
         "recent": orch.list_runs(con, limit=RECENT_RUNS),
         "jobs": [_job_info(j) for j in orch.list_jobs(con) if j["remote_run"]],
+        "today": orch.run_status_counts(con, orch.now_str()[:10] + " 00:00:00"),
     }
     if role == "operator":  # the screen may show customer data: viewers do not even learn what exists
         s["screen"] = [{"queue": h["queue"], "helper_running": h["running"], "live": h["watching"]}
@@ -536,252 +537,707 @@ INDEX_HTML = """<!doctype html>
 <html lang="th">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Orch</title>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
 <body>
-<header>
-  <h1>Orch</h1>
-  <div id="who"></div>
-  <div id="clock"></div>
-</header>
-<p id="error" class="error" hidden></p>
-<section>
-  <h2>Engine</h2>
-  <table><thead><tr><th>คิว</th><th>สถานะ</th><th>เครื่อง</th><th>heartbeat (เวลาเครื่อง)</th></tr></thead>
-  <tbody id="engines"></tbody></table>
-</section>
-<section>
-  <h2>กำลังรันและรอคิว</h2>
-  <table><thead><tr><th>#</th><th>Job</th><th>คิว</th><th>สถานะ</th><th>เวลา (เวลาเครื่อง)</th><th></th></tr></thead>
-  <tbody id="active"></tbody></table>
-</section>
-<section>
-  <h2>สั่งรัน</h2>
-  <p class="note">เฉพาะ Job ที่เปิด Remote run ไว้บนเครื่อง</p>
-  <table><thead><tr><th>Job</th><th>คิว</th><th></th><th></th></tr></thead>
-  <tbody id="jobs"></tbody></table>
-</section>
-<section id="screenbox" hidden>
-  <h2>หน้าจอสด</h2>
-  <p class="note">ดูอย่างเดียว ภาพอัปเดตทุก 2 วินาทีขณะคิวมีงานรัน และหยุดจับภาพเองเมื่อปิดหรือซ่อนหน้านี้ ทุกการดูมีบันทึก</p>
-  <table><thead><tr><th>คิว</th><th>ตัวจับภาพ</th><th></th></tr></thead>
-  <tbody id="screens"></tbody></table>
-  <div id="liveview" hidden><p id="livestatus" class="note"></p><img id="live" alt="หน้าจอสด" hidden></div>
-</section>
-<section>
-  <h2>ล่าสุด</h2>
-  <table><thead><tr><th>#</th><th>Job</th><th>คิว</th><th>สถานะ</th><th></th><th>เริ่ม (เวลาเครื่อง)</th><th>จบ (เวลาเครื่อง)</th><th>error</th></tr></thead>
-  <tbody id="recent"></tbody></table>
-</section>
-<section id="videobox" hidden>
-  <h2 id="videotitle"></h2>
-  <video id="video" controls playsinline preload="metadata"></video>
-</section>
-<section id="logbox" hidden>
-  <h2 id="logtitle"></h2>
-  <pre id="log"></pre>
-</section>
+<div class="app">
+  <nav class="rail" aria-label="เมนูหลัก">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">O</span>Orch</div>
+    <div id="rail-nav"></div>
+    <div class="rail-foot"><span id="rail-clock" class="num"></span><span id="rail-host"></span></div>
+  </nav>
+  <main class="main">
+    <div class="topbar">
+      <div class="title-block"><h1 id="page-title">Orch</h1><div class="sub" id="page-sub"></div></div>
+      <div class="spacer"></div>
+      <span class="fresh" id="fresh" role="status" aria-live="polite"></span>
+      <span class="who" id="who"></span>
+    </div>
+    <div id="view"></div>
+  </main>
+</div>
+<nav class="tabbar" id="tabbar" aria-label="เมนูหลัก"></nav>
+<div id="drawer-root"></div>
+<div id="dialog-root"></div>
+<div id="toast-root"></div>
 </body>
 </html>
 """
 
+# Layout: operator console. Desktop = left rail + list + run drawer; phone = bottom tabs, cards, full-screen
+# drawer. Light/dark from the OS. System fonts only (CSP default-src 'self': no font files are served).
 APP_CSS = """
-:root { --bg: #fff; --fg: #1d1d1f; --muted: #6e6e73; --line: #d2d2d7; --ok: #1a7f37; --bad: #cf222e;
-        --warn: #9a6700; --accent: #0969da; }
+:root {
+  --bg: #f3f5f6; --surface: #ffffff; --sunken: #e9edef; --line: #d5dce0; --fg: #172227; --muted: #5d6c73;
+  --accent: #0f6e72; --accent-fg: #ffffff; --accent-soft: #dcefee;
+  --run: #1f5fbf; --run-soft: #e1ebfa; --ok: #1d7a3f; --ok-soft: #dff1e5; --fail: #a35a00; --fail-soft: #fbecd6;
+  --dead: #b3261e; --dead-soft: #fbe2df; --wait: #5d6c73; --wait-soft: #e7ecee;
+  --shadow: 0 10px 30px rgba(15, 35, 45, .16); --scrim: rgba(10, 20, 25, .4);
+  --font: "Leelawadee UI", "Segoe UI", "Noto Sans Thai", Thonburi, system-ui, sans-serif;
+  --mono: Consolas, "Cascadia Mono", ui-monospace, monospace;
+  --tap: 44px;
+}
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #161618; --fg: #f2f2f2; --muted: #a1a1a6; --line: #3a3a3c; --ok: #3fb950; --bad: #f85149;
-          --warn: #d29922; --accent: #58a6ff; }
+  :root {
+    --bg: #101719; --surface: #172124; --sunken: #1d292d; --line: #2c3a3f; --fg: #e6eef0; --muted: #98a9b0;
+    --accent: #4fbdb8; --accent-fg: #062426; --accent-soft: #163a3b;
+    --run: #7fb0ff; --run-soft: #19294a; --ok: #6fd08f; --ok-soft: #15301f; --fail: #f0b25a; --fail-soft: #3a2a12;
+    --dead: #ff8a80; --dead-soft: #3d1b19; --wait: #98a9b0; --wait-soft: #243034;
+    --shadow: 0 10px 30px rgba(0, 0, 0, .5); --scrim: rgba(0, 0, 0, .55); color-scheme: dark;
+  }
 }
 * { box-sizing: border-box; }
-body { margin: 0 auto; max-width: 1100px; padding: 12px 16px 40px; background: var(--bg); color: var(--fg);
-       font: 14px/1.45 system-ui, "Segoe UI", "Leelawadee UI", sans-serif; }
-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; border-bottom: 1px solid var(--line); }
-h1 { font-size: 20px; margin: 4px 0; }
-h2 { font-size: 16px; margin: 20px 0 6px; }
-#who, #clock, .note { color: var(--muted); }
-section { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; }
-th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
-th { font-weight: 600; color: var(--muted); }
-td.err { white-space: normal; color: var(--bad); }
-.Succeeded, .on { color: var(--ok); } .Failed, .Dead, .off { color: var(--bad); }
-.Running { color: var(--accent); font-weight: 600; } .Pending, .warn { color: var(--warn); }
-button { font: inherit; padding: 2px 10px; }
-.error { color: var(--bad); }
-pre { background: color-mix(in srgb, var(--fg) 6%, transparent); padding: 8px; max-height: 60vh; overflow: auto;
-      white-space: pre-wrap; word-break: break-word; }
-#live, video { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); }
-td button + button { margin-left: 4px; }
+html, body { margin: 0; }
+body { background: var(--bg); color: var(--fg); font: 15px/1.5 var(--font); }
+button, select, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.num { font-variant-numeric: tabular-nums; }
+svg { flex: none; }
+
+.app { display: grid; grid-template-columns: 232px minmax(0, 1fr); min-height: 100vh; }
+.rail { background: var(--surface); border-right: 1px solid var(--line); padding: 18px 12px; display: flex; flex-direction: column; gap: 4px;
+        position: sticky; top: 0; height: 100vh; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 4px 10px 18px; font-weight: 700; font-size: 18px; }
+.brand-mark { width: 28px; height: 28px; border-radius: 8px; background: var(--accent); color: var(--accent-fg); display: grid; place-items: center; font-size: 15px; }
+.nav-btn { display: flex; align-items: center; gap: 10px; width: 100%; border: 0; background: none; padding: 10px 12px; border-radius: 8px; text-align: left; color: var(--muted); font-weight: 600; }
+.nav-btn:hover { background: var(--sunken); color: var(--fg); }
+.nav-btn[aria-current="page"] { background: var(--accent-soft); color: var(--accent); }
+.nav-btn svg { width: 18px; height: 18px; }
+.nav-count { margin-left: auto; background: var(--dead); color: #fff; border-radius: 999px; font-size: 12px; padding: 0 7px; font-weight: 600; }
+.rail-foot { margin-top: auto; font-size: 13px; color: var(--muted); padding: 10px; display: grid; gap: 4px; }
+
+.main { min-width: 0; padding: 20px max(24px, env(safe-area-inset-right, 0px)) 40px max(24px, env(safe-area-inset-left, 0px)); }
+.topbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+.title-block { min-width: 0; }
+.topbar h1 { font-size: 22px; margin: 0; }
+.topbar .sub { color: var(--muted); font-size: 13px; }
+.spacer { flex: 1; }
+.who { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.fresh { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; background: var(--surface); }
+.fresh .dot { background: var(--ok); }
+.fresh.stale { color: var(--fail); border-color: var(--fail); background: var(--fail-soft); }
+.fresh.stale .dot { background: var(--fail); }
+.link-btn { border: 0; background: none; padding: 0 0 0 4px; color: inherit; text-decoration: underline; font-size: 13px; }
+.banner { display: flex; gap: 10px; align-items: center; border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; font-size: 14px; }
+.banner.info { background: var(--accent-soft); }
+.banner.warn { background: var(--fail-soft); }
+.banner svg { width: 18px; height: 18px; color: var(--accent); }
+.banner.warn svg { color: var(--fail); }
+
+/* overview */
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 22px; }
+.tile { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; text-align: left; display: grid; gap: 2px; }
+.tile:hover { border-color: var(--accent); }
+.tile .label { font-size: 13px; color: var(--muted); }
+.tile .value { font-size: 30px; font-weight: 700; line-height: 1.15; }
+.tile .hint { font-size: 12px; color: var(--muted); }
+.tile.dead .value { color: var(--dead); } .tile.run .value { color: var(--run); } .tile.ok .value { color: var(--ok); }
+h2 { font-size: 16px; margin: 0 0 10px; }
+.section { margin-bottom: 26px; }
+.queues { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.queue-card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; display: grid; gap: 10px; align-content: start; }
+.queue-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.queue-name { font-weight: 700; font-size: 16px; }
+.facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; margin: 0; }
+.facts dt { color: var(--muted); } .facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.warn-text { color: var(--fail); }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--wait); flex: none; }
+.dot.on { background: var(--ok); } .dot.off { background: var(--dead); }
+.state-line { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.text-link { border: 0; background: none; padding: 0; color: var(--accent); text-decoration: underline; font-size: inherit; text-align: left; }
+
+.pill { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 2px 10px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.s-Running { color: var(--run); background: var(--run-soft); }
+.s-Running::before { animation: pulse 1.4s ease-in-out infinite; }
+.s-Succeeded, .s-on { color: var(--ok); background: var(--ok-soft); }
+.s-Failed, .s-paused { color: var(--fail); background: var(--fail-soft); }
+.s-Dead, .s-off { color: var(--dead); background: var(--dead-soft); }
+.s-Pending, .s-Cancelled, .s-Skipped { color: var(--wait); background: var(--wait-soft); }
+@keyframes pulse { 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .s-Running::before, .live-dot { animation: none; } }
+
+/* runs */
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 4px 12px; font-size: 13px; color: var(--muted); }
+.chip[aria-pressed="true"] { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+.chip .c { margin-left: 4px; font-weight: 600; }
+.field { border: 1px solid var(--line); background: var(--surface); border-radius: 8px; padding: 6px 10px; font-size: 14px; min-width: 0; }
+.search { flex: 1 1 200px; }
+.table-wrap { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 10px 14px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 11px 14px; border-bottom: 1px solid var(--line); vertical-align: middle; white-space: nowrap; }
+tbody tr { cursor: pointer; }
+tbody tr:hover { background: var(--sunken); }
+tbody tr[aria-selected="true"] { background: var(--accent-soft); }
+tr:last-child td { border-bottom: 0; }
+.job-cell { font-weight: 600; }
+.job-cell small { display: block; font-weight: 400; color: var(--muted); }
+.err-cell { color: var(--muted); max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
+.icons { display: inline-flex; gap: 6px; color: var(--muted); }
+.icons svg { width: 16px; height: 16px; }
+.run-cards { display: none; }
+.empty { padding: 32px; text-align: center; color: var(--muted); }
+
+/* start: one list per queue, the engine state said once in its header */
+.start-tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
+.start-tools .search { max-width: 420px; }
+.note { font-size: 13px; color: var(--muted); margin: 0; }
+.group { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 16px; overflow: hidden; }
+.group-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 16px; background: var(--sunken); border-bottom: 1px solid var(--line); }
+.group-head .qname { font-weight: 700; }
+.group-warn { padding: 10px 16px; font-size: 14px; background: var(--fail-soft); border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: center; }
+.group-warn svg { width: 18px; height: 18px; color: var(--fail); }
+.job-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 16px; align-items: center; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+.job-row:last-child { border-bottom: 0; }
+.job-name { font-weight: 600; font-size: 16px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.job-desc { margin: 2px 0 0; color: var(--muted); font-size: 14px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.job-last { font-size: 13px; color: var(--muted); display: grid; justify-items: end; gap: 2px; text-align: right; white-space: nowrap; }
+.busy { border: 0; font-size: 12px; font-weight: 600; color: var(--run); background: var(--run-soft); border-radius: 6px; padding: 1px 8px; }
+.off-tag { font-size: 12px; font-weight: 600; color: var(--wait); background: var(--wait-soft); border-radius: 6px; padding: 1px 8px; }
+.job-row .btn { min-width: 104px; }
+
+.btn { border: 1px solid var(--line); background: var(--surface); border-radius: 8px; padding: 8px 14px; font-weight: 600; font-size: 14px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; }
+.btn:hover { border-color: var(--fg); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+.btn.danger { color: var(--dead); border-color: var(--dead); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn svg { width: 16px; height: 16px; }
+
+/* run drawer */
+.scrim { position: fixed; inset: 0; background: var(--scrim); z-index: 20; }
+.drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(580px, 100%); background: var(--surface); z-index: 21; box-shadow: var(--shadow);
+          display: flex; flex-direction: column; padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) 0; }
+.drawer-head { padding: 16px 20px 12px; border-bottom: 1px solid var(--line); display: grid; gap: 8px; }
+.drawer-title { display: flex; align-items: flex-start; gap: 10px; }
+.drawer-title h2 { margin: 0; font-size: 19px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.rid { color: var(--muted); font-weight: 500; }
+.icon-btn { border: 0; background: none; padding: 6px; border-radius: 8px; color: var(--muted); }
+.icon-btn:hover { background: var(--sunken); color: var(--fg); }
+.icon-btn svg { width: 20px; height: 20px; }
+.drawer-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.drawer-body { overflow-y: auto; padding: 16px 20px 24px; display: grid; gap: 16px; align-content: start; flex: 1; }
+.error-box { background: var(--dead-soft); color: var(--dead); border-radius: 8px; padding: 10px 12px; font-size: 14px; overflow-wrap: anywhere; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); }
+.tab { border: 0; background: none; padding: 8px 12px; font-weight: 600; font-size: 14px; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; display: inline-flex; gap: 6px; align-items: center; }
+.tab[aria-selected="true"] { color: var(--accent); border-color: var(--accent); }
+.tab .badge { background: var(--sunken); border-radius: 999px; padding: 0 7px; font-size: 12px; color: var(--muted); }
+.log { background: #0f1a1d; color: #d7e3e6; border-radius: 8px; padding: 10px 12px; font: 12.5px/1.55 var(--mono); max-height: 55vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.log .t { color: #7d9399; } .log .WARN { color: #f0b25a; } .log .INFO { color: #8fd3cf; } .log .ERROR { color: #ff8a80; }
+.screen { border-radius: 8px; overflow: hidden; border: 1px solid var(--line); background: #0f1a1d; min-height: 120px; display: grid; place-items: center; }
+.screen img, .screen video { display: block; width: 100%; height: auto; }
+.screen .waiting { color: #98a9b0; padding: 24px; font-size: 14px; text-align: center; }
+.screen-bar { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); padding-top: 8px; flex-wrap: wrap; }
+.live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dead); animation: pulse 1.2s infinite; }
+.stack { display: grid; gap: 10px; }
+.parts { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.dialog-scrim { position: fixed; inset: 0; background: var(--scrim); z-index: 30; }
+.dialog { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(420px, calc(100% - 32px)); background: var(--surface); border-radius: 12px;
+          box-shadow: var(--shadow); z-index: 31; padding: 20px; display: grid; gap: 12px; }
+.dialog h3 { margin: 0; font-size: 17px; overflow-wrap: anywhere; }
+.dialog p { margin: 0; color: var(--muted); font-size: 14px; }
+.dialog .row { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(20px + env(safe-area-inset-bottom, 0px)); background: var(--fg); color: var(--bg);
+         padding: 10px 16px; border-radius: 10px; z-index: 40; font-size: 14px; box-shadow: var(--shadow); max-width: calc(100% - 32px); }
+.toast.bad { background: var(--dead); color: #fff; }
+
+.tabbar { display: none; }
+
+@media (max-width: 760px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+  .rail { display: none; }
+  .main { padding: 12px max(16px, env(safe-area-inset-right, 0px)) calc(96px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px)); }
+  .topbar h1 { font-size: 20px; }
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .table-wrap.runs-table { display: none; }
+  .run-cards { display: grid; gap: 8px; }
+  .run-card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: grid; gap: 6px; text-align: left; width: 100%; }
+  .run-card .top { display: flex; align-items: center; gap: 8px; }
+  .run-card .name { font-weight: 600; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .run-card .meta { font-size: 13px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .run-card .err { font-size: 13px; color: var(--dead); overflow-wrap: anywhere; }
+  .drawer { width: 100%; }
+  .tabbar { display: grid; grid-template-columns: repeat(3, 1fr); position: fixed; left: 0; right: 0; bottom: 0; z-index: 15; background: var(--surface);
+            border-top: 1px solid var(--line); padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
+  .tabbar button { border: 0; background: none; padding: 8px 4px 10px; display: grid; justify-items: center; gap: 2px; font-size: 12px; color: var(--muted); position: relative; }
+  .tabbar button[aria-current="page"] { color: var(--accent); }
+  .tabbar svg { width: 22px; height: 22px; }
+  .tabbar .nav-count { position: absolute; top: 4px; left: calc(50% + 8px); margin: 0; font-size: 11px; }
+  /* touch: every control at least 44 px tall, 8 px apart */
+  .chip, .tab, .field, .btn { min-height: var(--tap); }
+  .chip { padding: 0 14px; }
+  .chips, .toolbar { gap: 8px; }
+  .icon-btn { min-width: var(--tap); min-height: var(--tap); display: grid; place-items: center; }
+  .toolbar .field { flex: 1 1 140px; }
+  .job-row { grid-template-columns: minmax(0, 1fr) auto; gap: 10px 12px; }
+  .job-info { grid-column: 1 / -1; }
+  .job-last { justify-items: start; text-align: left; grid-auto-flow: column; gap: 8px; align-items: center; }
+  .start-tools .search { max-width: none; }
+}
 """
 
-# Every value from the server is shown with textContent, never innerHTML, so a log line that
-# contains HTML cannot inject a script.
+# Every value from the server is shown with textContent (h() and append), never parsed as HTML, so a log line
+# or job name that contains markup cannot inject a script. Icons are built with createElementNS.
 APP_JS = r"""
 "use strict";
+const SVGNS = "http://www.w3.org/2000/svg";
+const ICONS = {
+  overview: [["rect", { x: 3, y: 3, width: 7, height: 9, rx: 1.5 }], ["rect", { x: 14, y: 3, width: 7, height: 5, rx: 1.5 }],
+             ["rect", { x: 14, y: 12, width: 7, height: 9, rx: 1.5 }], ["rect", { x: 3, y: 16, width: 7, height: 5, rx: 1.5 }]],
+  runs: [["path", { d: "M8 6h13M8 12h13M8 18h13" }], ["circle", { cx: 3.5, cy: 6, r: 1 }], ["circle", { cx: 3.5, cy: 12, r: 1 }], ["circle", { cx: 3.5, cy: 18, r: 1 }]],
+  start: [["circle", { cx: 12, cy: 12, r: 9 }], ["path", { d: "M10 8.5v7l6-3.5z", fill: "currentColor" }]],
+  close: [["path", { d: "M6 6l12 12M18 6L6 18" }]],
+  video: [["rect", { x: 3, y: 6, width: 13, height: 12, rx: 2 }], ["path", { d: "M16 10l5-3v10l-5-3z" }]],
+  eye: [["path", { d: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" }], ["circle", { cx: 12, cy: 12, r: 3 }]],
+  stop: [["rect", { x: 6, y: 6, width: 12, height: 12, rx: 2 }]],
+  play: [["path", { d: "M8 5v14l11-7z", fill: "currentColor", stroke: "none" }]],
+  pause: [["rect", { x: 6, y: 5, width: 4, height: 14, rx: 1, fill: "currentColor", stroke: "none" }],
+          ["rect", { x: 14, y: 5, width: 4, height: 14, rx: 1, fill: "currentColor", stroke: "none" }]],
+  info: [["circle", { cx: 12, cy: 12, r: 9 }], ["path", { d: "M12 11v6M12 7.5v.5" }]],
+};
+function icon(name, label) {
+  const s = document.createElementNS(SVGNS, "svg");
+  for (const [k, v] of Object.entries({ viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 2,
+                                        "stroke-linecap": "round", "stroke-linejoin": "round" })) s.setAttribute(k, v);
+  if (label) { s.setAttribute("role", "img"); s.setAttribute("aria-label", label); }
+  else { s.setAttribute("aria-hidden", "true"); s.setAttribute("focusable", "false"); }
+  for (const [tag, attrs] of ICONS[name]) {
+    const el = document.createElementNS(SVGNS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    s.append(el);
+  }
+  return s;
+}
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid instanceof Node ? kid : String(kid));
+  return el;
+}
 const $ = (id) => document.getElementById(id);
-let timer = null, logRun = null, logAfter = 0, state = null;
+// like h(): null/false dropped, arrays flattened (replaceChildren would print them as text)
+function fill(el, ...kids) { el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false)); return el; }
 
-function cell(row, text, cls) {
-  const td = row.insertCell();
-  td.textContent = text == null ? "" : String(text);
-  if (cls) td.className = cls;
-  return td;
-}
-function button(row, label, enabled, title, onclick) {
-  const b = document.createElement("button");
-  b.textContent = label; b.disabled = !enabled; if (title) b.title = title;
-  b.addEventListener("click", onclick);
-  row.insertCell().appendChild(b);
-}
-function fill(id, items, draw, empty) {
-  const body = $(id); body.replaceChildren();
-  if (!items.length) { cell(body.insertRow(), empty, "note").colSpan = 9; return; }
-  for (const it of items) draw(body.insertRow(), it);
-}
-function showError(msg) { const e = $("error"); e.textContent = msg || ""; e.hidden = !msg; }
+const STATUS_TH = { Running: "กำลังรัน", Pending: "รอคิว", Succeeded: "สำเร็จ", Failed: "ล้มเหลว (retry)", Dead: "ล้มเหลว",
+                    Cancelled: "ยกเลิก", Skipped: "ข้าม" };
+const VIEWS = { overview: "ภาพรวม", runs: "งาน", start: "สั่งรัน" };
+const LIVE_STATUS = { "no-helper": "ตัวจับภาพของคิวนี้ไม่ทำงาน", "no-job": "งานนี้ไม่ได้รันอยู่แล้ว", "waiting": "รอภาพ..." };
+const POLL_MS = 3000, LIVE_MS = 2000, STALE_SEC = 10;
 
+const S = { data: null, sig: "", updatedAt: 0, error: null, view: "overview", filter: "all", queue: "all", q: "", jobQ: "",
+            sel: null, selRun: null, tab: "log", logAfter: 0, logLines: 0, livePaused: false };
+
+// ---- time: the server's local "YYYY-MM-DD HH:MM:SS" strings ----
+function parseTs(s) { if (!s) return null; const m = /^(\d+)-(\d+)-(\d+) (\d+):(\d+):(\d+)$/.exec(s); return m ? new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : null; }
+function serverNow() { return S.data ? new Date(parseTs(S.data.now).getTime() + (Date.now() - S.updatedAt)) : new Date(); }
+function showTs(s) { if (!s) return "–"; return S.data && s.slice(0, 10) !== S.data.now.slice(0, 10) ? s.slice(5, 16) : s.slice(11); }
+function dur(r) {
+  const a = parseTs(r.started_at), b = r.finished_at ? parseTs(r.finished_at) : (r.status === "Running" ? serverNow() : null);
+  if (!a || !b) return "–";
+  const s = Math.max(0, Math.round((b - a) / 1000));
+  return s >= 3600 ? `${Math.floor(s / 3600)} ชม. ${Math.floor(s % 3600 / 60)} นาที` : s >= 60 ? `${Math.floor(s / 60)} นาที ${s % 60} วินาที` : `${s} วินาที`;
+}
+
+// ---- data helpers ----
+const operator = () => S.data && S.data.user.role === "operator";
+function allRuns() {
+  const seen = new Map();
+  for (const r of [...S.data.active, ...S.data.recent]) seen.set(r.id, r);
+  return [...seen.values()].sort((a, b) => b.id - a.id);
+}
+const screenOf = (q) => (S.data.screen || []).find((s) => s.queue === q);
+const engineOf = (q) => S.data.engines.find((e) => e.queue === q) || { queue: q, running: false };
+const pill = (status) => h("span", { class: `pill s-${status}` }, STATUS_TH[status] || status);
+function enginePill(e) {
+  if (!e.running) return h("span", { class: "pill s-off" }, "engine หยุด");
+  if (e.stopping) return h("span", { class: "pill s-paused" }, "engine กำลังหยุด");
+  if (e.paused) return h("span", { class: "pill s-paused" }, "คิว pause อยู่");
+  return h("span", { class: "pill s-on" }, "engine ทำงาน");
+}
+const failedCount = () => (S.data && ((S.data.today.Dead || 0))) || 0;
+
+// ---- server ----
 async function api(path, opts) {
   const r = await fetch(path, Object.assign({ cache: "no-store", credentials: "same-origin" }, opts));
   const data = await r.json().catch(() => ({ error: r.status + " " + r.statusText }));
   if (!r.ok) throw new Error(data.error || (r.status + " " + r.statusText));
   return data;
 }
-async function post(path) {
-  try {
-    const res = await api(path, { method: "POST", headers: { "X-Orch-Request": "1" } });
-    showError(""); refresh(); return res;
-  } catch (e) { showError(e.message); }
-}
-
-function render(s) {
-  state = s;
-  const operator = s.user.role === "operator";
-  $("who").textContent = s.mode === "local" ? "โหมดดูอย่างเดียว (ไม่มีการล็อกอิน)" : s.user.email + " · " + s.user.role;
-  $("clock").textContent = "เวลาเครื่อง " + s.now;
-  const engineUp = {};
-  for (const e of s.engines) engineUp[e.queue] = e.running && !e.stopping;
-  fill("engines", s.engines, (row, e) => {
-    cell(row, e.queue);
-    cell(row, e.running ? (e.stopping ? "กำลังหยุด" : "ทำงาน") + (e.paused ? " (pause)" : "") : "ไม่ทำงาน",
-         e.running ? (e.paused ? "warn" : "on") : "off");
-    cell(row, e.host ? e.host + " pid " + e.pid : "");
-    cell(row, e.heartbeat);
-  }, "ยังไม่มีคิว");
-  fill("active", s.active, (row, r) => {
-    cell(row, r.id); cell(row, r.job_name); cell(row, r.queue); cell(row, r.status, r.status);
-    cell(row, r.status === "Running" ? "เริ่ม " + r.started_at : "รอ ตั้งแต่ " + r.scheduled_at);
-    button(row, "ยกเลิก", operator, operator ? "" : "ต้องเป็น operator",
-           () => { if (confirm("ยกเลิก run #" + r.id + " (" + r.job_name + ")?")) post("/api/runs/" + r.id + "/cancel"); });
-    row.addEventListener("dblclick", () => openLog(r.id));
-  }, "ไม่มีงานที่กำลังรันหรือรอคิว");
-  fill("jobs", s.jobs, (row, j) => {
-    cell(row, j.name); cell(row, j.queue);
-    button(row, "รันเดี๋ยวนี้", operator && j.enabled, !j.enabled ? "Job ถูกปิดอยู่" : (operator ? "" : "ต้องเป็น operator"),
-           () => post("/api/jobs/" + encodeURIComponent(j.name) + "/run"));
-    cell(row, !j.enabled ? "Job ถูกปิดอยู่" : (engineUp[j.queue] ? "" : "engine ของคิวนี้ไม่ทำงาน งานจะค้าง Pending จนกว่า engine จะทำงาน"),
-         "warn");
-  }, "ไม่มี Job ที่เปิด Remote run");
-  fill("recent", s.recent, (row, r) => {
-    cell(row, r.id); cell(row, r.job_name); cell(row, r.queue); cell(row, r.status, r.status);
-    const vc = row.insertCell();  // before the times so a phone shows it without scrolling sideways
-    for (const n of r.videos || []) {
-      const b = document.createElement("button");
-      b.textContent = "วิดีโอ " + n;
-      b.addEventListener("click", (ev) => { ev.stopPropagation(); openVideo(r, n); });
-      vc.appendChild(b);
-    }
-    cell(row, r.started_at); cell(row, r.finished_at); cell(row, r.error, "err");
-    row.style.cursor = "pointer";
-    row.addEventListener("click", () => openLog(r.id));
-  }, "ยังไม่มี run");
-  const screens = s.screen || [];
-  $("screenbox").hidden = !screens.length;
-  if (liveQueue != null && !screens.some((h) => h.queue === liveQueue)) toggleLive(liveQueue);
-  fill("screens", screens, (row, h) => {
-    cell(row, h.queue);
-    cell(row, h.helper_running ? "ทำงาน" : "ไม่ทำงาน", h.helper_running ? "on" : "off");
-    button(row, liveQueue === h.queue ? "ปิดภาพ" : "ดูหน้าจอสด", true, "", () => toggleLive(h.queue));
-  }, "");
-}
-
-function openVideo(r, n) {
-  $("videotitle").textContent = "วิดีโอ run #" + r.id + " " + r.job_name + " ส่วนที่ " + n + " (" + r.status + ")";
-  $("video").src = "/api/runs/" + r.id + "/video?n=" + n;
-  $("videobox").hidden = false;
-  $("videobox").scrollIntoView({ behavior: "smooth" });
-}
-
-// Live view: each image request keeps capture on for 30 s, so stopping the requests (closing the view,
-// hiding or closing the tab) is what turns capture off on the machine.
-let liveQueue = null, liveTimer = null, liveUrl = null;
-const LIVE_STATUS = { "no-helper": "ตัวจับภาพของคิวนี้ไม่ทำงาน", "no-job": "ไม่มีงานรันอยู่ในคิวนี้",
-                      "waiting": "รอภาพ..." };
-function toggleLive(q) {
-  liveQueue = liveQueue === q ? null : q;
-  $("liveview").hidden = liveQueue == null;
-  $("livestatus").textContent = liveQueue == null ? "" : "คิว " + liveQueue + ": กำลังขอภาพ...";
-  startLive();
-  if (state) render(state);
-}
-function startLive() {
-  clearInterval(liveTimer); liveTimer = null;
-  if (liveQueue != null && document.visibilityState === "visible") {
-    pollLive(); liveTimer = setInterval(pollLive, 2000);
-  } else if (liveQueue == null && liveUrl) {
-    URL.revokeObjectURL(liveUrl); liveUrl = null; $("live").removeAttribute("src"); $("live").hidden = true;
-  }
-}
-async function pollLive() {
-  const q = liveQueue;
-  if (q == null) return;
-  try {
-    const r = await fetch("/api/screen/" + encodeURIComponent(q),
-                          { cache: "no-store", credentials: "same-origin", headers: { "X-Orch-Request": "1" } });
-    if (q !== liveQueue) return;
-    if (r.status === 200) {
-      const url = URL.createObjectURL(await r.blob());
-      if (liveUrl) URL.revokeObjectURL(liveUrl);
-      liveUrl = url; $("live").src = url; $("live").hidden = false;
-      $("livestatus").textContent = "คิว " + q + " · ภาพเมื่อ " + new Date().toLocaleTimeString();
-    } else if (r.status === 204) {
-      $("live").hidden = true;
-      $("livestatus").textContent = "คิว " + q + ": " + (LIVE_STATUS[r.headers.get("X-Orch-Screen")] || "ยังไม่มีภาพ");
-    } else {
-      const d = await r.json().catch(() => ({}));
-      $("livestatus").textContent = "คิว " + q + ": " + (d.error || (r.status + " " + r.statusText));
-    }
-  } catch (e) { $("livestatus").textContent = "ดึงภาพไม่ได้: " + e.message; }
-}
-
-async function openLog(id) {
-  logRun = id; logAfter = 0;
-  $("log").textContent = ""; $("logbox").hidden = false;
-  await pollLog();
-  $("logbox").scrollIntoView({ behavior: "smooth" });
-}
-async function pollLog() {
-  if (logRun == null) return;
-  const d = await api("/api/runs/" + logRun + "/logs?after=" + logAfter);
-  $("logtitle").textContent = "Log ของ run #" + d.run.id + " " + d.run.job_name + " · " + d.run.status + " (เวลาเครื่อง)";
-  const out = $("log");
-  for (const l of d.lines) { out.append(l.ts + " " + l.level + " " + l.message + "\n"); logAfter = l.id; }
-  if (d.more) setTimeout(pollLog, 0);
-}
-
+async function post(path) { return api(path, { method: "POST", headers: { "X-Orch-Request": "1" } }); }
+let pollTimer = null;
 async function refresh() {
-  try { render(await api("/api/state")); await pollLog(); showError(""); }
-  catch (e) { showError("ดึงข้อมูลไม่ได้: " + e.message); }
+  try {
+    const d = await api("/api/state");
+    S.data = d; S.updatedAt = Date.now(); S.error = null;
+    const sig = JSON.stringify(Object.assign({}, d, { now: null }));
+    if (sig !== S.sig) { S.sig = sig; render(); } else { renderChrome(); }
+    if (S.sel != null) { await pollLog(); updateDrawer(); }
+  } catch (e) { S.error = e.message; renderChrome(); }
 }
 function schedule() {
-  clearInterval(timer); timer = null;
-  if (document.visibilityState === "visible") { refresh(); timer = setInterval(refresh, 3000); }
+  clearInterval(pollTimer); pollTimer = null;
+  if (document.visibilityState === "visible") { refresh(); pollTimer = setInterval(refresh, POLL_MS); }
+  syncLive();
 }
+
+// ---- navigation (a history entry per view: the back button works) ----
+function go(view) { closeRun(true); if (location.hash !== "#" + view) location.hash = view; else { S.view = view; render(); } }
+function fromHash() { const v = (location.hash || "").slice(1); S.view = VIEWS[v] ? v : "overview"; }
+function renderNav() {
+  const items = Object.entries(VIEWS).map(([k, label]) => ({ k, label, count: k === "runs" ? failedCount() : 0 }));
+  const mk = (cls, it) => h("button", { class: cls, type: "button", "aria-current": S.view === it.k ? "page" : null, onclick: () => go(it.k) },
+    icon(it.k), cls ? it.label : h("span", {}, it.label), it.count ? h("span", { class: "nav-count num", title: "ล้มเหลววันนี้" }, it.count) : null);
+  fill($("rail-nav"), ...items.map((it) => mk("nav-btn", it)));
+  fill($("tabbar"), ...items.map((it) => mk("", it)));
+}
+
+// ---- overview ----
+function viewOverview() {
+  const t = S.data.today, runs = allRuns();
+  const tile = (cls, label, value, hint, filter) => h("button", { class: `tile ${cls}`, type: "button", onclick: () => { S.filter = filter; go("runs"); } },
+    h("span", { class: "label" }, label), h("span", { class: "value num" }, value), h("span", { class: "hint" }, hint));
+  const done = (t.Succeeded || 0) + (t.Dead || 0) + (t.Failed || 0) + (t.Cancelled || 0) + (t.Skipped || 0);
+  const stoppedWaiting = runs.filter((r) => r.status === "Pending" && !engineOf(r.queue).running).length;
+  const fails = runs.filter((r) => r.status === "Dead" || r.status === "Failed").slice(0, 5);
+  return [
+    h("div", { class: "tiles" },
+      tile("dead", "ล้มเหลววันนี้", t.Dead || 0, (t.Failed || 0) + " ครั้งที่ retry ต่อ", "Dead"),
+      tile("run", "กำลังรัน", t.Running || 0, "ทุกคิว", "Running"),
+      tile("", "รอคิว", t.Pending || 0, stoppedWaiting ? stoppedWaiting + " งานรอ engine ที่หยุดอยู่" : "พร้อมรันเมื่อ engine ว่าง", "Pending"),
+      tile("ok", "สำเร็จวันนี้", t.Succeeded || 0, "จาก " + done + " งานที่จบวันนี้", "Succeeded")),
+    h("section", { class: "section" }, h("h2", {}, "คิวและ engine"),
+      h("div", { class: "queues" }, S.data.engines.map((e) => {
+        const cur = runs.find((r) => r.queue === e.queue && r.status === "Running");
+        const waiting = runs.filter((r) => r.queue === e.queue && r.status === "Pending").length;
+        const sc = screenOf(e.queue);
+        return h("div", { class: "queue-card" },
+          h("div", { class: "queue-head" }, h("span", { class: "queue-name" }, "คิว " + e.queue), h("span", { class: "spacer" }), enginePill(e)),
+          h("dl", { class: "facts" },
+            h("dt", {}, "กำลังรัน"), h("dd", {}, cur ? h("button", { class: "text-link", type: "button", onclick: () => openRun(cur) }, `#${cur.id} ${cur.job_name}`) : "–"),
+            h("dt", {}, "รอคิว"), h("dd", { class: "num" }, waiting ? waiting + " งาน" : "–"),
+            operator() ? [h("dt", {}, "ตัวจับภาพ"), h("dd", {}, !sc ? "ไม่ได้ติดตั้ง"
+              : h("span", { class: "state-line" }, h("span", { class: `dot ${sc.helper_running ? "on" : "off"}` }), sc.helper_running ? "ทำงาน" : "ไม่ทำงาน"))] : null,
+            h("dt", {}, "เครื่อง"), h("dd", {}, e.host ? `${e.host} · heartbeat ${showTs(e.heartbeat)}` : "–")),
+          cur && sc && sc.helper_running && operator() ? h("button", { class: "btn", type: "button", onclick: () => openRun(cur, "screen") }, icon("eye"), "ดูหน้าจอสด") : null);
+      }))),
+    h("section", { class: "section" }, h("h2", {}, "ล้มเหลวล่าสุด"), runList(fails, "ยังไม่มีงานที่ล้มเหลว")),
+  ];
+}
+
+// ---- runs ----
+const FILTERS = [["all", "ทั้งหมด"], ["Running", "กำลังรัน"], ["Pending", "รอคิว"], ["Dead", "ล้มเหลว"], ["Succeeded", "สำเร็จ"], ["Cancelled", "ยกเลิก"]];
+const matches = (r, f) => f === "all" || r.status === f || (f === "Dead" && r.status === "Failed");
+function filteredRuns() {
+  const q = S.q.trim().toLowerCase();
+  return allRuns().filter((r) => matches(r, S.filter) && (S.queue === "all" || r.queue === S.queue)
+    && (!q || r.job_name.toLowerCase().includes(q) || String(r.id) === q.replace("#", "")));
+}
+function viewRuns() {
+  const runs = allRuns();
+  return [
+    h("div", { class: "toolbar" },
+      h("div", { class: "chips", role: "group", "aria-label": "กรองตามสถานะ" }, FILTERS.map(([k, label]) =>
+        h("button", { class: "chip", type: "button", "aria-pressed": String(S.filter === k), onclick: () => { S.filter = k; render(); } },
+          label, h("span", { class: "c num" }, runs.filter((r) => matches(r, k)).length)))),
+      h("select", { class: "field", id: "queue-filter", "aria-label": "คิว", onchange: (e) => { S.queue = e.target.value; render(); } },
+        [["all", "ทุกคิว"], ...S.data.engines.map((e) => [e.queue, "คิว " + e.queue])].map(([v, l]) => h("option", { value: v, selected: S.queue === v }, l))),
+      h("input", { class: "field search", id: "run-search", type: "search", placeholder: "ค้นหาชื่องานหรือเลข run", "aria-label": "ค้นหางาน",
+        value: S.q, oninput: (e) => { S.q = e.target.value; fill($("run-list"), runList(filteredRuns(), "ไม่มีงานตามตัวกรองนี้")); } })),
+    h("div", { id: "run-list" }, runList(filteredRuns(), "ไม่มีงานตามตัวกรองนี้")),
+    h("p", { class: "note" }, "แสดงงานที่กำลังรัน รอคิว และ 50 run ล่าสุด · เวลาทั้งหมดเป็นเวลาของเครื่อง Orch"),
+  ];
+}
+function runList(list, emptyText) {
+  if (!list.length) return h("div", { class: "table-wrap" }, h("div", { class: "empty" }, emptyText));
+  const media = (r) => h("span", { class: "icons" },
+    r.videos && r.videos.length ? icon("video", "มีวิดีโอ") : null,
+    operator() && r.status === "Running" && screenOf(r.queue) ? icon("eye", "ดูหน้าจอสดได้") : null);
+  const when = (r) => r.started_at ? showTs(r.started_at) : "รอตั้งแต่ " + showTs(r.scheduled_at);
+  const errText = (r) => r.status === "Cancelled" ? "" : (r.error || "");
+  const table = h("div", { class: "table-wrap runs-table" }, h("table", {},
+    h("thead", {}, h("tr", {}, ["#", "งาน", "สถานะ", "คิว", "เริ่ม", "ใช้เวลา", "สาเหตุ", ""].map((t) => h("th", { scope: "col" }, t)))),
+    h("tbody", {}, list.map((r) => h("tr", { "aria-selected": String(S.sel === r.id), tabindex: "0", onclick: () => openRun(r),
+      onkeydown: (e) => { if (e.key === "Enter") openRun(r); } },
+      h("td", { class: "num" }, r.id),
+      h("td", { class: "job-cell" }, r.job_name, r.attempt > 1 ? h("small", {}, `ครั้งที่ ${r.attempt}`) : null),
+      h("td", {}, pill(r.status)), h("td", {}, r.queue), h("td", { class: "num" }, when(r)), h("td", { class: "num" }, dur(r)),
+      h("td", { class: "err-cell", title: errText(r) }, errText(r)), h("td", {}, media(r)))))));
+  const cards = h("div", { class: "run-cards" }, list.map((r) => h("button", { class: "run-card", type: "button", onclick: () => openRun(r) },
+    h("div", { class: "top" }, h("span", { class: "name" }, r.job_name), pill(r.status)),
+    h("div", { class: "meta" }, h("span", { class: "num" }, "#" + r.id), h("span", {}, "คิว " + r.queue), h("span", { class: "num" }, when(r)),
+      r.started_at ? h("span", { class: "num" }, dur(r)) : null, media(r)),
+    errText(r) ? h("div", { class: "err" }, errText(r)) : null)));
+  return h("div", {}, table, cards);
+}
+
+// ---- start ----
+function viewStart() {
+  return [
+    h("div", { class: "start-tools" },
+      h("input", { class: "field search", id: "job-search", type: "search", placeholder: "ค้นหางาน", "aria-label": "ค้นหางาน", value: S.jobQ,
+        oninput: (e) => { S.jobQ = e.target.value; fill($("job-groups"), ...jobGroups()); } }),
+      h("span", { class: "note" }, "เฉพาะงานที่เปิด Remote run · สร้างหรือแก้งานจาก GUI หรือ CLI บนเครื่อง")),
+    h("div", { id: "job-groups" }, jobGroups()),
+  ];
+}
+function jobGroups() {
+  const q = S.jobQ.trim().toLowerCase();
+  const names = [...new Set(S.data.jobs.map((j) => j.queue))].sort();
+  const groups = names.map((qn) => ({ e: engineOf(qn), list: S.data.jobs.filter((j) => j.queue === qn
+    && (!q || j.name.toLowerCase().includes(q) || (j.description || "").toLowerCase().includes(q))) })).filter((g) => g.list.length);
+  if (!S.data.jobs.length) return [h("div", { class: "group" }, h("div", { class: "empty" }, "ยังไม่มีงานที่เปิด Remote run: เปิดได้จาก GUI หรือ orch.py change <งาน> --remote-run บนเครื่อง"))];
+  if (!groups.length) return [h("div", { class: "group" }, h("div", { class: "empty" }, "ไม่พบงานที่ตรงกับคำค้น"))];
+  return groups.map(({ e, list }) => h("section", { class: "group", "aria-label": "คิว " + e.queue },
+    h("div", { class: "group-head" }, h("span", { class: "qname" }, "คิว " + e.queue), enginePill(e)),
+    e.running ? null : h("div", { class: "group-warn" }, icon("info"), h("span", {}, "สั่งรันได้ แต่งานจะรอคิวจนกว่า engine ของคิวนี้จะกลับมาทำงาน")),
+    list.map((j) => jobRow(j, e))));
+}
+function jobRow(j, e) {
+  const runs = allRuns();
+  const last = runs.find((r) => r.job_name === j.name && r.finished_at);
+  const active = runs.find((r) => r.job_name === j.name && (r.status === "Running" || r.status === "Pending"));
+  const can = operator() && j.enabled;
+  return h("div", { class: "job-row" },
+    h("div", { class: "job-info" },
+      h("div", { class: "job-name" }, j.name,
+        j.enabled ? null : h("span", { class: "off-tag" }, "ปิดอยู่"),
+        active ? h("button", { class: "busy", type: "button", onclick: () => openRun(active) }, (active.status === "Running" ? "กำลังรัน" : "รอคิว") + " #" + active.id) : null),
+      j.description ? h("p", { class: "job-desc" }, j.description) : null),
+    h("div", { class: "job-last" }, last ? [h("span", {}, "ครั้งล่าสุด"), pill(last.status), h("span", { class: "num" }, showTs(last.finished_at))] : h("span", {}, "ไม่มีใน 50 run ล่าสุด")),
+    h("button", { class: "btn primary", type: "button", disabled: !can,
+      title: !operator() ? "ต้องเป็น operator" : !j.enabled ? "งานนี้ถูกปิดอยู่บนเครื่อง" : null,
+      onclick: () => ask(`รัน ${j.name} เดี๋ยวนี้?`,
+        (active ? `งานนี้${active.status === "Running" ? "กำลังรัน" : "รอคิว"}อยู่แล้ว (#${active.id}) ถ้ารันจะได้อีกรอบหนึ่งต่อคิว ` : "")
+        + `งานจะเข้าคิว ${j.queue}` + (e.running ? " และเริ่มเมื่อ engine ว่าง" : " แต่ engine ของคิวนี้หยุดอยู่"),
+        "รันเดี๋ยวนี้", "ไม่รัน", () => startJob(j)) }, icon("play"), "รัน"));
+}
+async function startJob(j) {
+  try {
+    const d = await post("/api/jobs/" + encodeURIComponent(j.name) + "/run");
+    toast(`สั่งรัน ${j.name} แล้ว (#${d.run_id})`);
+    refresh();
+  } catch (e) { toast("สั่งรันไม่ได้: " + e.message, true); }
+}
+
+// ---- run drawer: built once per run; refresh() updates its head, the log is appended to ----
+function openRun(r, tab) {
+  S.sel = r.id; S.selRun = r; S.tab = tab || "log"; S.logAfter = 0; S.logLines = 0; S.livePaused = false;
+  buildDrawer();  // builds the Log panel, which starts reading the log
+}
+function closeRun(quiet) {
+  if (S.sel == null) return;
+  S.sel = null; S.selRun = null; stopLive();
+  fill($("drawer-root"));
+  if (!quiet) render();
+}
+function liveAvailable(r) { const sc = operator() && screenOf(r.queue); return !!(sc && r.status === "Running"); }
+function drawerTabs(r) {
+  return [["log", "Log"], liveAvailable(r) ? ["screen", "หน้าจอสด"] : null,
+          r.videos && r.videos.length ? ["video", "วิดีโอ", r.videos.length] : null].filter(Boolean);
+}
+function buildDrawer() {
+  const r = S.selRun;
+  fill($("drawer-root"), 
+    h("div", { class: "scrim", onclick: () => closeRun() }),
+    h("aside", { class: "drawer", role: "dialog", "aria-modal": "true", "aria-label": `run #${r.id} ${r.job_name}` },
+      h("div", { class: "drawer-head", id: "drawer-head" }),
+      h("div", { class: "drawer-body" },
+        h("dl", { class: "facts", id: "drawer-facts" }), h("div", { id: "drawer-error" }),
+        h("div", { class: "tabs", role: "tablist", id: "drawer-tabs" }), h("div", { id: "drawer-panel" }))));
+  updateDrawer(true);
+}
+function updateDrawer(rebuildPanel) {
+  if (S.sel == null) return;
+  const fresh = allRuns().find((x) => x.id === S.sel);
+  if (fresh) S.selRun = Object.assign({}, S.selRun, fresh);
+  const r = S.selRun;
+  const tabs = drawerTabs(r);
+  if (!tabs.some(([k]) => k === S.tab)) { S.tab = "log"; rebuildPanel = true; }
+  const actions = [];
+  if (r.status === "Running" || r.status === "Pending")
+    actions.push(h("button", { class: "btn danger", type: "button", disabled: !operator(), title: operator() ? null : "ต้องเป็น operator",
+      onclick: () => ask(`ยกเลิก #${r.id} ${r.job_name}?`, r.status === "Running" ? "engine จะหยุดโปรเซสของงานนี้ภายในประมาณ 2 วินาที ย้อนกลับไม่ได้" : "งานจะไม่ถูกรัน",
+        "ยกเลิกงาน", "ไม่ยกเลิก", () => cancelRun(r)) }, icon("stop"), "ยกเลิกงาน"));
+  if (liveAvailable(r) && S.tab !== "screen") actions.push(h("button", { class: "btn", type: "button", onclick: () => setTab("screen") }, icon("eye"), "ดูหน้าจอสด"));
+  if (r.videos && r.videos.length && S.tab !== "video") actions.push(h("button", { class: "btn", type: "button", onclick: () => setTab("video") }, icon("video"), "ดูวิดีโอ"));
+  fill($("drawer-head"), 
+    h("div", { class: "drawer-title" }, h("h2", {}, r.job_name, h("span", { class: "rid num" }, "  #" + r.id)),
+      h("button", { class: "icon-btn", type: "button", "aria-label": "ปิด", onclick: () => closeRun() }, icon("close"))),
+    h("div", { class: "state-line" }, pill(r.status), h("span", { class: "note" }, `คิว ${r.queue} · ครั้งที่ ${r.attempt} · trigger ${r.trigger}`)),
+    actions.length ? h("div", { class: "drawer-actions" }, actions) : null);
+  const e = engineOf(r.queue);
+  fill($("drawer-facts"), 
+    h("dt", {}, "เข้าคิว"), h("dd", { class: "num" }, showTs(r.scheduled_at)),
+    h("dt", {}, "เริ่ม"), h("dd", { class: "num" }, r.started_at ? showTs(r.started_at) : "ยังไม่เริ่ม"),
+    h("dt", {}, "จบ"), h("dd", { class: "num" }, showTs(r.finished_at)),
+    h("dt", {}, "ใช้เวลา"), h("dd", { class: "num" }, dur(r)),
+    r.exit_code != null ? [h("dt", {}, "exit code"), h("dd", { class: "num" }, r.exit_code)] : null,
+    r.status === "Pending" && !e.running ? [h("dt", {}, "หมายเหตุ"), h("dd", { class: "warn-text" }, "engine ของคิวนี้หยุดอยู่")] : null);
+  fill($("drawer-error"), r.error && r.status !== "Cancelled" ? h("div", { class: "error-box" }, r.error) : "");
+  fill($("drawer-tabs"), ...tabs.map(([k, label, n]) => h("button", { class: "tab", type: "button", role: "tab", "aria-selected": String(S.tab === k),
+    onclick: () => setTab(k) }, label, n ? h("span", { class: "badge num" }, n) : null)));
+  if (rebuildPanel) buildPanel();
+}
+function setTab(k) { S.tab = k; S.livePaused = false; stopLive(); updateDrawer(true); }
+function buildPanel() {
+  const r = S.selRun;
+  let panel;
+  if (S.tab === "log") panel = h("div", { class: "log", id: "log", role: "log", "aria-label": "log ของ run" });
+  else if (S.tab === "screen") panel = h("div", {},
+    h("div", { class: "screen", id: "live-box" }, h("div", { class: "waiting", id: "live-wait" }, "กำลังขอภาพ...")),
+    h("div", { class: "screen-bar" }, h("span", { class: "live-dot", id: "live-dot" }), h("span", { id: "live-status" }), h("span", { class: "spacer" }),
+      h("button", { class: "btn", type: "button", id: "live-toggle", onclick: () => { S.livePaused = !S.livePaused; syncLive(); } })),
+    h("p", { class: "note" }, "ภาพอัปเดตทุก 2 วินาที และหยุดเองเมื่อซ่อนแท็บหรือปิดแผงนี้ (เครื่องหยุดจับภาพภายใน 30 วินาที) · การดูถูกบันทึก"));
+  else panel = h("div", { class: "stack" },
+    h("div", { class: "parts", role: "group", "aria-label": "ส่วนของวิดีโอ" }, r.videos.map((n, i) => h("button", { class: "chip", type: "button", "aria-pressed": String(i === 0),
+      onclick: (ev) => { for (const b of ev.currentTarget.parentNode.children) b.setAttribute("aria-pressed", String(b === ev.currentTarget));
+                        $("video").src = `/api/runs/${r.id}/video?n=${n}`; } }, "ส่วนที่ " + n))),
+    h("div", { class: "screen" }, h("video", { id: "video", controls: true, playsinline: true, preload: "none", src: `/api/runs/${r.id}/video?n=${r.videos[0]}` })),
+    h("p", { class: "note" }, "วิดีโอหน้าจอของ run นี้ เก็บไว้เฉพาะงานที่ล้มเหลว และลบเองเมื่อครบอายุ"));
+  fill($("drawer-panel"), panel);
+  if (S.tab === "log") { S.logAfter = 0; S.logLines = 0; pollLog(); }
+  syncLive();
+}
+// One read at a time per Log panel: two reads from the same `after` would append the same lines twice.
+let logBox = null, logBusy = false;
+async function pollLog() {
+  const box = $("log");
+  if (S.sel == null || S.tab !== "log" || !box || (logBusy && logBox === box)) return;
+  const id = S.sel;
+  logBusy = true; logBox = box;
+  try {
+    const d = await api(`/api/runs/${id}/logs?after=${S.logAfter}`);
+    if (S.sel !== id || $("log") !== box) return;
+    S.selRun = Object.assign({}, S.selRun, d.run);
+    const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
+    if (d.lines.length && !S.logLines) fill(box);  // drop the "no log yet" note
+    for (const l of d.lines) {
+      box.append(h("div", {}, h("span", { class: "t" }, showTs(l.ts) + " "), h("span", { class: l.level }, l.level.padEnd(4) + " "), l.message));
+      S.logAfter = l.id; S.logLines++;
+    }
+    if (!S.logLines && !box.childNodes.length) box.append(h("div", { class: "t" }, "ยังไม่มี log"));
+    if (atEnd) box.scrollTop = box.scrollHeight;
+    if (d.more) setTimeout(pollLog, 0);
+  } catch (e) { toast("อ่าน log ไม่ได้: " + e.message, true); }
+  finally { if (logBox === box) logBusy = false; }
+}
+async function cancelRun(r) {
+  try { await post(`/api/runs/${r.id}/cancel`); toast(`ยกเลิก #${r.id} แล้ว`); refresh(); }
+  catch (e) { toast("ยกเลิกไม่ได้: " + e.message, true); }
+}
+
+// ---- live view: each image request keeps capture on for 30 s, so stopping the requests (pause, hidden tab,
+// closed drawer) is what turns capture off on the machine ----
+let liveTimer = null, liveUrl = null;
+function stopLive() { clearInterval(liveTimer); liveTimer = null; }
+function syncLive() {
+  stopLive();
+  if (S.sel == null || S.tab !== "screen" || !$("live-box")) return;
+  const on = !S.livePaused && document.visibilityState === "visible";
+  $("live-dot").hidden = !on;
+  fill($("live-toggle"), icon(on ? "pause" : "play"), on ? "หยุดดู" : "ดูต่อ");
+  if (!on) { $("live-status").textContent = "หยุดดูอยู่"; return; }
+  pollLive(); liveTimer = setInterval(pollLive, LIVE_MS);
+}
+async function pollLive() {
+  const r = S.selRun;
+  if (!r || !$("live-box")) return stopLive();
+  try {
+    const res = await fetch("/api/screen/" + encodeURIComponent(r.queue), { cache: "no-store", credentials: "same-origin", headers: { "X-Orch-Request": "1" } });
+    if (!$("live-box") || S.tab !== "screen") return;
+    if (res.status === 200) {
+      const url = URL.createObjectURL(await res.blob());
+      let img = $("live-img");
+      if (!img) { img = h("img", { id: "live-img", alt: "หน้าจอของเครื่อง คิว " + r.queue }); fill($("live-box"), img); }
+      img.src = url;
+      if (liveUrl) URL.revokeObjectURL(liveUrl);
+      liveUrl = url;
+      $("live-status").textContent = "ภาพเมื่อ " + new Date().toLocaleTimeString("th-TH");
+    } else if (res.status === 204) {
+      fill($("live-box"), h("div", { class: "waiting" }, LIVE_STATUS[res.headers.get("X-Orch-Screen")] || "ยังไม่มีภาพ"));
+      $("live-status").textContent = "";
+    } else {
+      const d = await res.json().catch(() => ({}));
+      $("live-status").textContent = d.error || (res.status + " " + res.statusText);
+    }
+  } catch (e) { $("live-status").textContent = "ดึงภาพไม่ได้: " + e.message; }
+}
+
+// ---- dialog + toast (the page's own: native ask() blocks the poll and looks foreign on phones) ----
+function ask(title, text, okLabel, cancelLabel, onOk) {
+  const close = () => { fill($("dialog-root")); document.removeEventListener("keydown", esc, true); };
+  const esc = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
+  const cancel = h("button", { class: "btn", type: "button", onclick: close }, cancelLabel);
+  fill($("dialog-root"), h("div", { class: "dialog-scrim", onclick: close }),
+    h("div", { class: "dialog", role: "alertdialog", "aria-modal": "true", "aria-label": title }, h("h3", {}, title), h("p", {}, text),
+      h("div", { class: "row" }, cancel, h("button", { class: "btn primary", type: "button", onclick: () => { close(); onOk(); } }, okLabel))));
+  document.addEventListener("keydown", esc, true);
+  cancel.focus();
+}
+let toastTimer = null;
+function toast(msg, bad) {
+  fill($("toast-root"), h("div", { class: "toast" + (bad ? " bad" : ""), role: "status" }, msg));
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => fill($("toast-root")), bad ? 6000 : 2600);
+}
+
+// ---- render ----
+function renderChrome() {
+  if (S.data) {
+    const local = S.data.mode === "local";
+    $("who").textContent = local ? "ดูอย่างเดียว (ไม่มีการล็อกอิน)" : `${S.data.user.email} · ${S.data.user.role}`;
+    $("rail-clock").textContent = "เวลาเครื่อง " + showTs(S.data.now);
+    const host = S.data.engines.find((e) => e.host);
+    $("rail-host").textContent = host ? "เครื่อง " + host.host : "";
+    if (S.view === "overview") $("page-sub").textContent = "สถานะของทุกคิว · เวลาเครื่อง " + showTs(S.data.now);
+  }
+  const age = S.updatedAt ? Math.round((Date.now() - S.updatedAt) / 1000) : null;
+  const stale = S.error || age == null || age > STALE_SEC;
+  const el = $("fresh");
+  el.className = "fresh" + (stale ? " stale" : "");
+  fill(el, h("span", { class: "dot" }),
+    age == null ? (S.error ? "ดึงข้อมูลไม่ได้" : "กำลังโหลด...") : stale ? `ข้อมูลเก่า ${age} วินาที` : age <= 1 ? "อัปเดตแล้ว" : `อัปเดตเมื่อ ${age} วินาทีที่แล้ว`,
+    stale && age != null ? h("button", { class: "link-btn", type: "button", onclick: refresh }, "ลองใหม่") : null);
+  const banner = $("error-banner");
+  if (banner) banner.hidden = !S.error;
+  if (banner && S.error) banner.lastChild.textContent = "ติดต่อเครื่อง Orch ไม่ได้ (" + S.error + ") ข้อมูลด้านล่างอาจไม่ล่าสุด กำลังลองใหม่ทุก 3 วินาที";
+}
+function render() {
+  renderNav();
+  $("page-title").textContent = VIEWS[S.view];
+  $("page-sub").textContent = { overview: "", runs: "กดงานเพื่อดู log หน้าจอสด และวิดีโอ", start: "สั่งรันงานที่เปิด Remote run ไว้" }[S.view];
+  if (!S.data) { fill($("view"), h("div", { class: "empty" }, S.error ? "ดึงข้อมูลไม่ได้: " + S.error : "กำลังโหลด...")); renderChrome(); return; }
+  const active = document.activeElement && document.activeElement.id;
+  const banners = [h("div", { class: "banner warn", id: "error-banner", role: "alert", hidden: true }, icon("info"), h("span", {}))];
+  if (S.data.mode === "local") banners.push(h("div", { class: "banner info" }, icon("info"),
+    h("span", {}, "หน้าเว็บนี้เปิดแบบดูอย่างเดียวโดยไม่มีการล็อกอิน (--no-auth) จึงสั่งรัน ยกเลิก ดูหน้าจอสด และวิดีโอไม่ได้")));
+  else if (!operator()) banners.push(h("div", { class: "banner info" }, icon("info"),
+    h("span", {}, "คุณเป็น viewer: ดูสถานะและ log ได้ แต่สั่งรัน ยกเลิก ดูหน้าจอสด และวิดีโอไม่ได้ ติดต่อเจ้าของระบบถ้าต้องการสิทธิ์ operator")));
+  fill($("view"), ...banners, ...[].concat({ overview: viewOverview, runs: viewRuns, start: viewStart }[S.view]()));
+  if (active && $(active) && ["run-search", "job-search", "queue-filter"].includes(active)) {
+    const el = $(active); el.focus();
+    if (el.setSelectionRange && el.value) el.setSelectionRange(el.value.length, el.value.length);
+  }
+  renderChrome();
+  if (S.sel != null) updateDrawer();
+}
+
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.sel != null && !$("dialog-root").childNodes.length) closeRun(); });
 document.addEventListener("visibilitychange", schedule);
-document.addEventListener("visibilitychange", startLive);
-document.addEventListener("DOMContentLoaded", schedule);
+window.addEventListener("hashchange", () => { fromHash(); closeRun(true); render(); });
+document.addEventListener("DOMContentLoaded", () => { fromHash(); render(); schedule(); setInterval(renderChrome, 1000); });
 """
 
 PAGES = {

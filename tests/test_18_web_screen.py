@@ -180,7 +180,17 @@ class TestStateForRoles(WebScreenCase):
         csp = h["Content-Security-Policy"]
         self.assertIn("default-src 'self'", csp)
         self.assertIn("img-src 'self' blob:", csp)
-        self.assertIn('id="screenbox"', body.decode("utf-8"))
+        page = body.decode("utf-8")
+        for part in ('id="view"', 'id="drawer-root"', 'id="tabbar"', 'src="/app.js"'):
+            self.assertIn(part, page)
+        js = self.req("/app.js", live_header=False)[2].decode("utf-8")
+        self.assertIn('"/api/screen/"', js)
+        self.assertIn('"X-Orch-Request": "1"', js)  # the live view sends the header its endpoint requires
+        css = self.req("/app.css", live_header=False)[2].decode("utf-8")
+        for asset in (page, js):  # CSP default-src 'self' blocks inline styles
+            self.assertNotIn("style=", asset)
+        self.assertNotIn("@import", css)  # no fonts or stylesheets from elsewhere
+        self.assertNotIn("url(http", css)
 
 
 class TestByteRange(DBTestCase):

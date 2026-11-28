@@ -890,6 +890,14 @@ def _require_operator(con, email: str, target, what: str) -> None:
     raise PermissionDenied(reason)
 
 
+def run_status_counts(con, since: str) -> dict[str, int]:
+    """{status: runs} of the runs finished at or after `since`, plus every Running and Pending run: the web
+    overview's "today" tiles (the page's own run list holds only the latest runs)."""
+    return {r["status"]: r["n"] for r in con.execute(
+        "SELECT status, COUNT(*) AS n FROM job_run WHERE status IN ('Running', 'Pending') OR finished_at >= ?"
+        " GROUP BY status", (since,)).fetchall()}
+
+
 def list_web_audit(con, limit: int = 100) -> list[dict]:
     return [dict(r) for r in con.execute("SELECT * FROM web_audit ORDER BY id DESC LIMIT ?", (limit,))]
 

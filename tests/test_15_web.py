@@ -69,6 +69,7 @@ class TestWebLocal(DBTestCase):
         self.assertEqual(s["user"], {"email": "local", "role": "viewer"})
         self.assertEqual([j["name"] for j in s["jobs"]], ["remote"])  # only remote_run jobs
         self.assertNotIn("params", s["jobs"][0])  # params may hold secrets
+        self.assertEqual(s["today"], {})  # run counts since midnight, by status (the overview's tiles)
         self.assertIn("default", [e["queue"] for e in s["engines"]])
         self.assertRegex(s["now"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
 

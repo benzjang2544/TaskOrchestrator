@@ -120,6 +120,18 @@ class TestWebAccess(DBTestCase):
             orch.web_enqueue(self.con, "allowed", VIEW)
         self.assertEqual(len(self.audit()), 3)
 
+    def test_run_status_counts_for_the_overview(self):
+        def run(status, finished):
+            self.con.execute("INSERT INTO job_run(job_id, job_name, queue, status, finished_at) VALUES(1,'a','q',?,?)",
+                             (status, finished))
+        today, yesterday = "2026-11-28 09:00:00", "2026-11-27 23:59:59"
+        for status, finished in (("Dead", today), ("Dead", today), ("Dead", yesterday), ("Succeeded", today),
+                                 ("Succeeded", yesterday), ("Failed", today), ("Running", None), ("Pending", None),
+                                 ("Pending", None)):
+            run(status, finished)
+        counts = orch.run_status_counts(self.con, "2026-11-28 00:00:00")
+        self.assertEqual(counts, {"Dead": 2, "Succeeded": 1, "Failed": 1, "Running": 1, "Pending": 2})
+
     def test_local_cancel_unchanged(self):
         orch.create_job(self.con, "a", "command", CMD)
         rid, _ = orch.enqueue(self.con, "a")
