@@ -327,6 +327,12 @@ python orch.py logs 123 --follow              :: ดู log ต่อเนื�
 - **แท็บ Queue / Runs**: 200 run ล่าสุด กรองด้วยช่อง Status และ Queue ได้ ดับเบิลคลิก (หรือกด Open log) เพื่อดู log
 - **แท็บ Log**: ถ้างานยังรันอยู่ log ใหม่จะต่อท้ายเองทุก 2 วินาที บรรทัด WARN เป็นสีส้ม
 
+### เว็บ (Phase 2 ยังไม่เสร็จ: ตอนนี้ดูได้อย่างเดียว)
+`python orch.py web --no-auth` แล้วเปิด `http://127.0.0.1:8765/` บนเครื่องเดียวกัน
+หน้าเว็บแสดงสถานะ engine, งานที่กำลังรันและรอคิว, Job ที่เปิด Remote run และ 50 run ล่าสุด (คลิกที่ run เพื่อดู log)
+อัปเดตเองทุก 3 วินาทีตอนที่เปิดแท็บอยู่ และเวลาทั้งหมดเป็นเวลาของเครื่อง
+โหมดนี้สั่งรันหรือยกเลิกไม่ได้ (ปุ่มกดไม่ได้ และ server ตอบ 403) การล็อกอินผ่าน Cloudflare Access และการสั่งงานจากนอกเครื่องจะมาใน slice ถัดไป
+
 **ระดับของบรรทัด log:** `OUT` = output ของงาน, `INFO` = เหตุการณ์ปกติ (เริ่ม/จบ), `WARN` = เหตุการณ์ที่ควรดู (timeout, kill, retry, output ยาวเกินแล้วถูกตัด)
 แต่ละรอบเก็บ output ได้สูงสุด 5,000 บรรทัด และ 2,000 ตัวอักษรต่อบรรทัด
 
@@ -670,6 +676,7 @@ stop-engine [--queue Q] [--wait SEC]    หยุด engine ของคิว�
 install-startup --queue Q --trigger boot|logon [--user U] [--apply]
 web-user list | operator EMAIL | viewer EMAIL | remove EMAIL   สิทธิ์ของผู้ใช้เว็บ (ไม่อยู่ในรายชื่อ = viewer)
 web-user audit [--limit N]              ดูว่าใครสั่งอะไรจากเว็บ
+web --no-auth [--port 8765] [--bind 127.0.0.1]   เปิดหน้าเว็บแบบดูอย่างเดียว (Phase 2 ยังไม่เสร็จ: ยังไม่มีการล็อกอิน)
 
 params : --command --file --args --cwd --conn --query --query-file --url --method
          --body --header K:V (ซ้ำได้) --expect --params JSON

@@ -75,8 +75,9 @@ Orch เป็นตัวตั้งเวลารันงานแทน Wi
 |---|---|
 | `orch.py` | core ทั้งหมด: DB, schedule, jobs, runs, executor, engine, `_exec`, install-startup และ CLI |
 | `orch_gui.py` | GUI (tkinter) เรียกฟังก์ชันใน `orch.py` เท่านั้น ไม่มี business logic ของตัวเอง |
+| `orch_web.py` | เว็บ (`http.server`, Phase 2) เรียกฟังก์ชันใน `orch.py` เท่านั้น `orch.py web` import แบบ lazy |
 | `tools/backup_db.py` | สคริปต์ backup `orch.db` (ใช้เป็นงานชนิด `python` ใน Orch ไม่ได้ import `orch.py`) |
-| `tests/` | ชุดทดสอบ `unittest` (`helpers.py` + `test_01` ถึง `test_13`) |
+| `tests/` | ชุดทดสอบ `unittest` (`helpers.py` + `test_01` ถึง `test_15`) |
 | `*.bat` | ตัวเปิดโปรแกรมสำหรับผู้ใช้ (ASCII + CRLF) |
 | `setup.ps1` / `uninstall.ps1` | ตัวติดตั้งและตัวถอนการติดตั้ง (UTF-8 **with BOM** + CRLF เพราะ PowerShell 5.1 อ่านไฟล์ที่ไม่มี BOM เป็น ANSI ทำให้ข้อความภาษาไทยเพี้ยน) |
 | `logs/engine-<queue>.log` | log ของ engine (สร้างข้างไฟล์ DB) |
@@ -379,6 +380,15 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
   ตอนแก้ไขงาน ถ้าข้อความ schedule ไม่เปลี่ยนจะส่ง `schedules=None` จึงไม่รีเซ็ต `next_run_at`
 - แท็บ Log ต่อท้ายเฉพาะบรรทัดใหม่ (`get_logs(after_id)`) และหยุดดึงเมื่อ run จบแล้ว
 
+### เว็บ (`orch_web.py`, Phase 2 slice S2)
+- `make_server(bind, port, auth)` สร้าง `ThreadingHTTPServer` แต่ละ request เปิด `connect()` ของตัวเองแล้วปิด ทุกการเขียนอยู่ใน `web_enqueue`/`web_cancel` (`tx()`)
+- ตอนนี้มีแค่โหมด `local` (`--no-auth`): ทุกคนเป็น `viewer` จึงไม่มี POST ไหนผ่าน ถ้าไม่ใส่ `--no-auth` จะ exit 2 (ยังไม่ได้ตั้ง `ORCH_WEB_TEAM`/`ORCH_WEB_AUD` หรือโหมด access ยังไม่ได้ทำ ซึ่งจะมาใน S3)
+- GET `/`, `/app.js`, `/app.css`, `/api/state`, `/api/runs/<id>/logs?after=<log_id>` (สูงสุด `MAX_LOG_LINES` = 500 บรรทัด, `more` บอกว่ายังมีต่อ)
+- POST `/api/jobs/<name>/run`, `/api/runs/<id>/cancel`: body ไม่เกิน `MAX_BODY` = 4 KB, ต้องมี `X-Orch-Request: 1` และ `Origin` (ถ้ามี) ต้องตรงกับ `Host` แล้วจึงตรวจ role
+- `/api/state` ส่งเฉพาะชื่อ คิว enabled และคำอธิบายของ Job ที่เปิด `remote_run` **ไม่ส่ง params** เพราะอาจมี connection string
+- ทุก response มี `Content-Security-Policy: default-src 'self'` (JS/CSS แยกเป็นไฟล์เพราะ inline ถูกบล็อก), `nosniff`, `no-store` และหน้าเว็บแสดงข้อมูลด้วย `textContent` เท่านั้น
+- log: `logs/web.log` ข้าง DB บรรทัดละ IP, method, path (ไม่มี query string), status, อีเมล ไม่บันทึก header หรือ cookie
+
 ## 15. การลงทะเบียนกับ Task Scheduler
 
 `build_startup_script(queue, trigger, user)` สร้างสคริปต์ PowerShell:
@@ -490,6 +500,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `test_12_stress` | lock contention (เฉพาะเมื่อตั้ง `ORCH_STRESS=1`) |
 | `test_13_backup` | `tools/backup_db.py`: ไฟล์ที่ได้ครบ, หา DB จาก `ORCH_DB`, เก็บ N ไฟล์ล่าสุด |
 | `test_14_web_access` | Phase 2: migrate v2 → v3, `remote_run`, บทบาทเว็บ, กฎของ `web_enqueue`/`web_cancel` และ audit, CLI `web-user` |
+| `test_15_web` | Phase 2 S2: เว็บโหมด `local` ผ่าน HTTP จริง (port สุ่ม): หน้าเว็บ + security header, `/api/state` ไม่ส่ง params, log + ขีดจำกัด 500 บรรทัด, input ผิดได้ 400/404, ทุก POST ได้ 403 โดยไม่มีอะไรเปลี่ยน, `orch.py web` ไม่ยอมเริ่มถ้าไม่ได้ตั้งค่า |
 
 ## 18. ส่วนที่เพิ่มหรือตีความจาก SPEC
 

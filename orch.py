@@ -1473,10 +1473,15 @@ def recover(con, queue: str) -> list[int]:
 
 def setup_engine_logging(queue: str) -> str:
     """Log to stdout (if any) and logs/engine-<queue>.log next to the DB."""
+    return setup_file_logging(f"engine-{re.sub(r'[^A-Za-z0-9_.-]', '_', queue)}")
+
+
+def setup_file_logging(stem: str) -> str:
+    """Log to stdout (if any) and logs/<stem>.log next to the DB; returns the log path."""
     from logging.handlers import RotatingFileHandler
     log_dir = os.path.join(os.path.dirname(db_path()), "logs")
     os.makedirs(log_dir, exist_ok=True)
-    path = os.path.join(log_dir, f"engine-{re.sub(r'[^A-Za-z0-9_.-]', '_', queue)}.log")
+    path = os.path.join(log_dir, f"{stem}.log")
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s [%(threadName)s] %(message)s", "%Y-%m-%d %H:%M:%S")
     log.handlers.clear()
     log.setLevel(logging.INFO)
@@ -2004,6 +2009,11 @@ def cmd_web_user(args) -> int:
     return 0
 
 
+def cmd_web(args) -> int:
+    import orch_web  # lazy: the CLI/engine never need http.server
+    return orch_web.serve(args.bind, args.port, no_auth=args.no_auth)
+
+
 def cmd_end(args) -> int:
     print(f"run #{args.run_id}: {cancel_run(connect(), args.run_id)}")
     return 0
@@ -2179,6 +2189,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("email", nargs="?", metavar="EMAIL")
     sp.add_argument("--limit", type=int, default=100, help="audit: rows to show")
     sp.set_defaults(func=cmd_web_user)
+
+    sp = sub.add_parser("web", help="web page to watch and control runs (orch_web.py)")
+    sp.add_argument("--port", type=int, default=8765)
+    sp.add_argument("--bind", default="127.0.0.1", help="address to listen on (default 127.0.0.1: this machine only)")
+    sp.add_argument("--no-auth", action="store_true", help="no login: view only, every POST is refused (403)")
+    sp.set_defaults(func=cmd_web)
 
     sp = sub.add_parser("install-startup", help="register the engine with Windows Task Scheduler (prints by default)")
     sp.add_argument("--queue", default="default")
