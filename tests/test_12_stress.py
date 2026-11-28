@@ -206,10 +206,13 @@ class TestStress(DBTestCase):
             self.assertGreater(len([r for r in done if r["status"] == "Succeeded"]), 10, q)
             self.assertEqual({r["status"] for r in done} - {"Succeeded"}, set(), q)
             # serial: never two runs of one queue at once. Timestamps have 1 s resolution, so order
-            # exactly by run_log ids (a single autoincrement sequence shared by all writers).
+            # exactly by run_log ids (a single autoincrement sequence shared by all writers). A span starts at
+            # run_job's "run #N of ..." line: lines logged while still Pending ("queued from web by ...") don't count.
             span = {}
             for r in done:
-                ids = [l["id"] for l in orch.get_logs(self.con, r["id"]) if l["level"] != "OUT"]
+                logs = [l for l in orch.get_logs(self.con, r["id"]) if l["level"] != "OUT"]
+                start = next(i for i, l in enumerate(logs) if l["message"].startswith(f"run #{r['id']} of "))
+                ids = [l["id"] for l in logs[start:]]
                 span[r["id"]] = (min(ids), max(ids))
             done = sorted(done, key=lambda r: span[r["id"]][0])
             for prev, cur in zip(done, done[1:]):
