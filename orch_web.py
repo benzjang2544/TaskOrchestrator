@@ -3,13 +3,22 @@
 Like orch_gui.py it only calls functions in orch.py; the rules (remote_run, roles, audit) live there.
 `python orch.py web [--port 8765] [--bind 127.0.0.1] [--no-auth]`. See docs/design.md sections 4-6.
 
-Slice S2: only the local (--no-auth) mode exists. It is view-only: every POST is refused with 403.
-Cloudflare Access JWT checking (the `access` mode) comes in S3.
+Modes:
+- access (default): every request needs a Cloudflare Access JWT that passes AccessVerifier; the
+  email in it picks the role (orch.web_role). Needs ORCH_WEB_TEAM and ORCH_WEB_AUD.
+- local (--no-auth): nobody signs in, everyone is a viewer, every POST is refused with 403.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
+import os
 import re
+import threading
+import time
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -34,11 +43,156 @@ class HttpError(Exception):
 
 
 class LocalAuth:
-    """--no-auth: nobody signs in, everyone is a viewer, so the role check refuses every POST."""
+    """--no-auth: nobody signs in, everyone is a viewer, and POST is refused before reaching orch.py."""
     mode = "local"
 
     def identify(self, handler) -> tuple[str, str]:
         return "local", "viewer"
+
+
+# --- Cloudflare Access JWT (RS256, stdlib only; docs/design.md section 5.2) ---------------------
+
+CLOCK_SKEW = 60          # seconds of clock difference allowed for exp / nbf
+KEYS_TTL = 3600          # re-fetch the team's signing keys at least this often
+KEYS_MIN_REFETCH = 60    # an unknown kid triggers a re-fetch, but not more often than this
+MAX_TOKEN = 8192         # bytes; a real Access JWT is ~1 KB
+# DER prefix of DigestInfo for SHA-256 (RFC 8017 section 9.2, note 1)
+SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+TEAM_RE = re.compile(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
+
+
+def _b64url(s: str) -> bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def _b64url_int(s: str) -> int:
+    return int.from_bytes(_b64url(s), "big")
+
+
+def rsa_pkcs1_sha256_verify(n: int, e: int, message: bytes, signature: bytes) -> bool:
+    """RSASSA-PKCS1-v1_5 verify with SHA-256: rebuild the whole encoded block and compare it at once."""
+    k = (n.bit_length() + 7) // 8
+    if len(signature) != k:
+        return False
+    s = int.from_bytes(signature, "big")
+    if s >= n:
+        return False
+    em = pow(s, e, n).to_bytes(k, "big")
+    t = SHA256_DIGEST_INFO + hashlib.sha256(message).digest()
+    if k < len(t) + 11:
+        return False
+    expected = b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t
+    return hmac.compare_digest(em, expected)
+
+
+def fetch_team_keys(team: str) -> dict:
+    """{kid: (n, e)} of the RS256 keys at https://<team>/cdn-cgi/access/certs."""
+    import urllib.request
+    with urllib.request.urlopen(f"https://{team}/cdn-cgi/access/certs", timeout=10) as r:
+        data = json.loads(r.read(1 << 20))
+    return {k["kid"]: (_b64url_int(k["n"]), _b64url_int(k["e"]))
+            for k in data.get("keys", []) if k.get("kty") == "RSA" and k.get("kid")}
+
+
+class AccessVerifier:
+    """Checks a Cloudflare Access JWT: RS256 signature by a team key, iss, aud, exp/nbf and email."""
+
+    def __init__(self, team: str, aud: str, fetch_keys=None, clock=time.time):
+        self.team, self.aud = team, aud
+        self.issuer = f"https://{team}"
+        self._fetch = fetch_keys or (lambda: fetch_team_keys(team))
+        self._clock = clock
+        self._keys: dict = {}
+        self._fetched_at = None
+        self._lock = threading.Lock()
+
+    def _key(self, kid: str):
+        with self._lock:
+            now = self._clock()
+            stale = self._fetched_at is None or now - self._fetched_at > KEYS_TTL
+            unknown = kid not in self._keys and (self._fetched_at is None or now - self._fetched_at > KEYS_MIN_REFETCH)
+            if stale or unknown:
+                try:
+                    self._keys = self._fetch()
+                    self._fetched_at = now
+                except Exception as e:
+                    orch.log.warning("web: cannot fetch Access signing keys: %s", e)
+                    if self._fetched_at is None:
+                        raise HttpError(503, "cannot fetch Cloudflare Access signing keys") from None
+            return self._keys.get(kid)
+
+    def verify(self, token: str) -> str:
+        """Return the signed-in email, or raise HttpError(401)."""
+        def deny(why: str):
+            raise HttpError(401, f"not signed in: {why}")
+        if not token:
+            deny("no Cloudflare Access token")
+        if len(token) > MAX_TOKEN or token.count(".") != 2:
+            deny("malformed token")
+        h64, p64, s64 = token.split(".")
+        try:
+            header, claims, sig = json.loads(_b64url(h64)), json.loads(_b64url(p64)), _b64url(s64)
+        except (ValueError, TypeError):
+            deny("malformed token")
+        if not isinstance(header, dict) or not isinstance(claims, dict):
+            deny("malformed token")
+        if header.get("alg") != "RS256":
+            deny("token must be RS256")
+        key = self._key(str(header.get("kid")))
+        if key is None:
+            deny("unknown signing key")
+        if not rsa_pkcs1_sha256_verify(key[0], key[1], f"{h64}.{p64}".encode("ascii"), sig):
+            deny("bad signature")
+        aud = claims.get("aud")
+        if self.aud not in (aud if isinstance(aud, list) else [aud]):
+            deny("token is for another application (aud)")
+        if claims.get("iss") != self.issuer:
+            deny("token is from another team (iss)")
+        now = self._clock()
+        exp, nbf = claims.get("exp"), claims.get("nbf", 0)
+        if not isinstance(exp, (int, float)) or exp + CLOCK_SKEW < now:
+            deny("token expired")
+        if not isinstance(nbf, (int, float)) or nbf - CLOCK_SKEW > now:
+            deny("token not valid yet")
+        email = claims.get("email")
+        if not isinstance(email, str) or "@" not in email:
+            deny("token has no email")
+        return email.strip().lower()
+
+
+class AccessAuth:
+    """Cloudflare Access: the JWT (never the plain email header) names the user; orch.web_role names the role."""
+    mode = "access"
+
+    def __init__(self, verifier: AccessVerifier):
+        self.verifier = verifier
+
+    def identify(self, handler) -> tuple[str, str]:
+        token = handler.headers.get("Cf-Access-Jwt-Assertion")
+        if not token:
+            try:
+                morsel = SimpleCookie(handler.headers.get("Cookie", "")).get("CF_Authorization")
+            except CookieError:
+                morsel = None
+            token = morsel.value if morsel else None
+        email = self.verifier.verify(token)
+        con = orch.connect()
+        try:
+            return email, orch.web_role(con, email)
+        finally:
+            con.close()
+
+
+def access_auth_from_env() -> AccessAuth:
+    team = os.environ.get("ORCH_WEB_TEAM", "").strip().removeprefix("https://").rstrip("/")
+    aud = os.environ.get("ORCH_WEB_AUD", "").strip()
+    if not (team and aud):
+        raise orch.OrchError(
+            "web needs Cloudflare Access settings: set ORCH_WEB_TEAM (e.g. myteam.cloudflareaccess.com) and "
+            "ORCH_WEB_AUD (the Access application's AUD tag) with setx /M, or start with --no-auth (view only)")
+    if not TEAM_RE.fullmatch(team):
+        raise orch.OrchError(f"ORCH_WEB_TEAM {team!r} is not a host name like myteam.cloudflareaccess.com")
+    return AccessAuth(AccessVerifier(team, aud))
 
 
 # --- data for the page (read-only; built only from orch.py functions) ---------------------------
@@ -170,15 +324,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("X-Orch-Request") != "1" or (
                 origin and urlsplit(origin).netloc != self.headers.get("Host")):
             raise HttpError(403, "cross-site request refused")
-        if role != "operator":
-            raise HttpError(403, "permission denied: operator role required"
-                            + (" (this web runs with --no-auth: view only)" if self.auth.mode == "local" else ""))
+        if self.auth.mode == "local":
+            raise HttpError(403, "permission denied: operator role required (this web runs with --no-auth: view only)")
+        # Signed-in users go through orch.py, which checks the role itself and audits refusals too.
         con = orch.connect()
         try:
             if run_m:
                 rid, st = orch.web_enqueue(con, run_m.group(1), email)
                 return 200, None, {"run_id": rid, "status": st}
             return 200, None, {"result": orch.web_cancel(con, int(cancel_m.group(1)), email)}
+        except orch.OrchError as e:
+            msg = str(e)
+            raise HttpError(403 if msg.startswith("permission denied") else 404 if "not found" in msg else 400,
+                            msg) from None
         finally:
             con.close()
 
@@ -191,20 +349,17 @@ def make_server(bind: str, port: int, auth=None) -> ThreadingHTTPServer:
 
 
 def serve(bind: str, port: int, no_auth: bool = False) -> int:
-    import os
-    if not no_auth:
-        if not (os.environ.get("ORCH_WEB_TEAM") and os.environ.get("ORCH_WEB_AUD")):
-            raise orch.OrchError(
-                "web needs Cloudflare Access settings: set ORCH_WEB_TEAM (e.g. myteam.cloudflareaccess.com) and "
-                "ORCH_WEB_AUD (the Access application's AUD tag) with setx /M, or start with --no-auth (view only)")
-        raise orch.OrchError("Cloudflare Access login is not built yet (Phase 2 slice S3); use --no-auth for now")
+    # Refuse to start without Access settings: a forgotten setting behind a Tunnel would open the
+    # web to everyone, while --no-auth stays view-only even if exposed by mistake.
+    auth = LocalAuth() if no_auth else access_auth_from_env()
     log_path = orch.setup_file_logging("web")
     orch.connect().close()  # create/migrate the DB before the first request
-    srv = make_server(bind, port, LocalAuth())
+    srv = make_server(bind, port, auth)
     host, port = srv.server_address[:2]
     if bind not in ("127.0.0.1", "localhost", "::1"):
         orch.log.warning("web listens on %s: other machines can reach it, not only this one", bind)
-    orch.log.info("web on http://%s:%s/ (mode local: view only, no login), log %s", host, port, log_path)
+    orch.log.info("web on http://%s:%s/ (mode %s%s), log %s", host, port, auth.mode,
+                  ": view only, no login" if no_auth else f", team {auth.verifier.team}", log_path)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

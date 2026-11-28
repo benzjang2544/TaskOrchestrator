@@ -77,7 +77,7 @@ Orch เป็นตัวตั้งเวลารันงานแทน Wi
 | `orch_gui.py` | GUI (tkinter) เรียกฟังก์ชันใน `orch.py` เท่านั้น ไม่มี business logic ของตัวเอง |
 | `orch_web.py` | เว็บ (`http.server`, Phase 2) เรียกฟังก์ชันใน `orch.py` เท่านั้น `orch.py web` import แบบ lazy |
 | `tools/backup_db.py` | สคริปต์ backup `orch.db` (ใช้เป็นงานชนิด `python` ใน Orch ไม่ได้ import `orch.py`) |
-| `tests/` | ชุดทดสอบ `unittest` (`helpers.py` + `test_01` ถึง `test_15`) |
+| `tests/` | ชุดทดสอบ `unittest` (`helpers.py` + `test_01` ถึง `test_16`) |
 | `*.bat` | ตัวเปิดโปรแกรมสำหรับผู้ใช้ (ASCII + CRLF) |
 | `setup.ps1` / `uninstall.ps1` | ตัวติดตั้งและตัวถอนการติดตั้ง (UTF-8 **with BOM** + CRLF เพราะ PowerShell 5.1 อ่านไฟล์ที่ไม่มี BOM เป็น ANSI ทำให้ข้อความภาษาไทยเพี้ยน) |
 | `logs/engine-<queue>.log` | log ของ engine (สร้างข้างไฟล์ DB) |
@@ -380,9 +380,16 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
   ตอนแก้ไขงาน ถ้าข้อความ schedule ไม่เปลี่ยนจะส่ง `schedules=None` จึงไม่รีเซ็ต `next_run_at`
 - แท็บ Log ต่อท้ายเฉพาะบรรทัดใหม่ (`get_logs(after_id)`) และหยุดดึงเมื่อ run จบแล้ว
 
-### เว็บ (`orch_web.py`, Phase 2 slice S2)
+### เว็บ (`orch_web.py`, Phase 2 slice S2–S3)
 - `make_server(bind, port, auth)` สร้าง `ThreadingHTTPServer` แต่ละ request เปิด `connect()` ของตัวเองแล้วปิด ทุกการเขียนอยู่ใน `web_enqueue`/`web_cancel` (`tx()`)
-- ตอนนี้มีแค่โหมด `local` (`--no-auth`): ทุกคนเป็น `viewer` จึงไม่มี POST ไหนผ่าน ถ้าไม่ใส่ `--no-auth` จะ exit 2 (ยังไม่ได้ตั้ง `ORCH_WEB_TEAM`/`ORCH_WEB_AUD` หรือโหมด access ยังไม่ได้ทำ ซึ่งจะมาใน S3)
+- โหมด `local` (`--no-auth`): ทุกคนเป็น `viewer` และ POST ถูกปฏิเสธ (403) ก่อนถึง `orch.py`
+- โหมด `access` (ค่าปกติ): ต้องตั้ง `ORCH_WEB_TEAM` + `ORCH_WEB_AUD` ไม่อย่างนั้น `orch.py web` exit 2 ทุก request (รวมหน้าเว็บ) ต้องมี JWT
+  จาก header `Cf-Access-Jwt-Assertion` หรือ cookie `CF_Authorization` ที่ `AccessVerifier` ตรวจผ่าน ไม่ผ่านตอบ 401 และไม่เชื่อ header `Cf-Access-Authenticated-User-Email` เลย
+- `AccessVerifier`: รับเฉพาะ `RS256`, ตรวจลายเซ็น PKCS#1 v1.5 + SHA-256 ด้วย `pow(sig, e, n)` แล้วเทียบทั้งก้อนด้วย `hmac.compare_digest`,
+  `aud` ต้องมี `ORCH_WEB_AUD`, `iss` = `https://<team>`, `exp`/`nbf` เผื่อเวลาคลาด `CLOCK_SKEW` = 60 วินาที, ต้องมี `email`, token ไม่เกิน `MAX_TOKEN` = 8 KB
+- key ของทีมดึงจาก `https://<team>/cdn-cgi/access/certs` เก็บไว้ `KEYS_TTL` = 1 ชั่วโมง และเจอ `kid` ที่ไม่รู้จักจะดึงใหม่ได้ไม่ถี่กว่า `KEYS_MIN_REFETCH` = 60 วินาที
+  ถ้ายังไม่เคยดึงได้เลยตอบ 503 ถ้าเคยดึงได้แล้วใช้ key เดิมต่อ
+- role มาจาก `web_role(email)` ส่วนการตรวจว่าเป็น operator และการบันทึก `denied` ทำใน `web_enqueue`/`web_cancel` (`permission denied` → 403, `not found` → 404, อื่น ๆ → 400)
 - GET `/`, `/app.js`, `/app.css`, `/api/state`, `/api/runs/<id>/logs?after=<log_id>` (สูงสุด `MAX_LOG_LINES` = 500 บรรทัด, `more` บอกว่ายังมีต่อ)
 - POST `/api/jobs/<name>/run`, `/api/runs/<id>/cancel`: body ไม่เกิน `MAX_BODY` = 4 KB, ต้องมี `X-Orch-Request: 1` และ `Origin` (ถ้ามี) ต้องตรงกับ `Host` แล้วจึงตรวจ role
 - `/api/state` ส่งเฉพาะชื่อ คิว enabled และคำอธิบายของ Job ที่เปิด `remote_run` **ไม่ส่ง params** เพราะอาจมี connection string
@@ -501,6 +508,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `test_13_backup` | `tools/backup_db.py`: ไฟล์ที่ได้ครบ, หา DB จาก `ORCH_DB`, เก็บ N ไฟล์ล่าสุด |
 | `test_14_web_access` | Phase 2: migrate v2 → v3, `remote_run`, บทบาทเว็บ, กฎของ `web_enqueue`/`web_cancel` และ audit, CLI `web-user` |
 | `test_15_web` | Phase 2 S2: เว็บโหมด `local` ผ่าน HTTP จริง (port สุ่ม): หน้าเว็บ + security header, `/api/state` ไม่ส่ง params, log + ขีดจำกัด 500 บรรทัด, input ผิดได้ 400/404, ทุก POST ได้ 403 โดยไม่มีอะไรเปลี่ยน, `orch.py web` ไม่ยอมเริ่มถ้าไม่ได้ตั้งค่า |
+| `test_16_web_auth` | Phase 2 S3: ตรวจ JWT ด้วย RSA key ทดสอบ (สร้างใน test): ไม่มี token / ลายเซ็นปลอม / แก้ payload / alg อื่น / aud, iss ผิด / หมดอายุ / ไม่มี email ต้องได้ 401, cache และการดึง key ใหม่, header อีเมลอย่างเดียวไม่ผ่าน, viewer สั่งไม่ได้ (403 + audit), operator สั่งรันและยกเลิกได้, CSRF |
 
 ## 18. ส่วนที่เพิ่มหรือตีความจาก SPEC
 
