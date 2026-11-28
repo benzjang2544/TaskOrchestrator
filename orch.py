@@ -23,6 +23,11 @@ import sys
 import threading
 import time
 
+if __name__ == "__main__":
+    # `python orch.py` runs this file as __main__; without this alias `import orch` (orch_web) would load
+    # a second copy whose OrchError main() cannot catch.
+    sys.modules.setdefault("orch", sys.modules[__name__])
+
 SCHEMA_VERSION = 3  # 2: engine_lock.stop_requested; 3: job_def.remote_run, web_user, web_audit
 TS_FMT = "%Y-%m-%d %H:%M:%S"
 ORCH_FILE = os.path.abspath(__file__)
