@@ -119,6 +119,17 @@ function Set-InstallAcl([string]$Dir, [string[]]$Writers) {
     Invoke-Exe 'icacls.exe' @((Join-Path $Dir '*'), '/reset', '/T', '/C', '/Q') | Out-Null
 }
 
+function Set-PrivateAcl([string]$Dir, [string[]]$Writers) {
+    # videos\ and screen\ may show customer data or passwords: no Users read access (unlike the rest of the folder,
+    # which Set-InstallAcl leaves readable). The web runs as SYSTEM and the screen helper as a writer, so both can
+    # still use them. Run after Set-InstallAcl, whose /reset /T puts every child back to plain inheritance.
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    $grants = @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+    foreach ($w in $Writers) { $grants += "${w}:(OI)(CI)M" }
+    Invoke-Exe 'icacls.exe' (@($Dir, '/inheritance:r', '/grant:r') + $grants + @('/Q')) | Out-Null
+    Invoke-Exe 'icacls.exe' @((Join-Path $Dir '*'), '/reset', '/T', '/C', '/Q') -OkCodes @(0, 2) | Out-Null
+}
+
 function Get-SessionUser {
     # The user signed in to this session. An elevation with another admin's credentials stays in the same session,
     # so the owner of its explorer.exe is the person at the screen, not the account typed at the UAC prompt.
@@ -337,7 +348,8 @@ try {
         if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $writers += $w }
     }
     Set-InstallAcl $InstallDir $writers
-    Ok "เขียนได้เฉพาะ SYSTEM, Administrators, $($writers -join ', ') (ผู้ใช้อื่นอ่านได้อย่างเดียว)"
+    foreach ($sub in 'videos', 'screen') { Set-PrivateAcl (Join-Path $InstallDir $sub) $writers }
+    Ok "เขียนได้เฉพาะ SYSTEM, Administrators, $($writers -join ', ') (ผู้ใช้อื่นอ่านได้อย่างเดียว ยกเว้น videos และ screen ที่อ่านไม่ได้เลย)"
     $others = @($writers | Select-Object -Skip 1)
     if ($others) {
         Warn "$($others -join ', ') สั่งงานให้รันในนาม SYSTEM ได้ จึงเท่ากับมีสิทธิ์ admin ของเครื่องนี้"

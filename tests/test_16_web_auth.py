@@ -143,6 +143,43 @@ class TestVerifier(unittest.TestCase):
         self.v.verify(make_jwt(kid="k2", exp=far))
         self.assertEqual(self.keys.calls, 3)  # refreshed after the TTL
 
+    def test_failed_refresh_keeps_cached_keys_and_backs_off(self):
+        self.v.verify(make_jwt(exp=int(self.now) + 10 * orch_web.KEYS_TTL))
+        down = [0]
+
+        def broken():
+            down[0] += 1
+            raise OSError("certs endpoint down")
+        self.v._fetch = broken
+        self.now += orch_web.KEYS_TTL + 1  # the cache is stale: a refresh is due
+        far = int(self.now) + 3600
+        for _ in range(5):  # every request: cached key still verifies, one fetch attempt only
+            self.assertEqual(self.v.verify(make_jwt(exp=far)), OP)
+        self.assertEqual(down[0], 1)
+        self.now += orch_web.KEYS_MIN_REFETCH + 1
+        self.v.verify(make_jwt(exp=far))
+        self.assertEqual(down[0], 2)  # retried after the back-off, not on every request
+
+    def test_refresh_does_not_hold_the_lock_during_the_fetch(self):
+        self.v.verify(make_jwt(exp=int(self.now) + 10 * orch_web.KEYS_TTL))
+        started, release = threading.Event(), threading.Event()
+
+        def slow():
+            started.set()
+            release.wait(10)
+            return {"k1": (KEY[0], KEY[1])}
+        self.v._fetch = slow
+        self.now += orch_web.KEYS_TTL + 1
+        far = int(self.now) + 3600
+        t = threading.Thread(target=self.v.verify, args=(make_jwt(exp=far),))
+        t.start()
+        self.assertTrue(started.wait(10))
+        done = threading.Event()
+        threading.Thread(target=lambda: (self.v.verify(make_jwt(exp=far)), done.set())).start()
+        self.assertTrue(done.wait(5), "a second request waited for the slow key fetch")
+        release.set()
+        t.join(10)
+
     def test_key_server_down(self):
         def broken():
             raise OSError("down")
@@ -235,6 +272,16 @@ class TestWebAccessMode(DBTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(orch.get_run(self.con, d["run_id"])["status"], "Cancelled")
         self.assertEqual([a[:2] for a in self.audit()], [(OP, "run"), (OP, "cancel")])
+
+    def test_job_names_with_spaces_and_thai(self):
+        import urllib.parse
+        for name in ("backup db", "รายงาน ประจำวัน"):
+            orch.create_job(self.con, name, "command", CMD, remote_run=1)
+            status, d = self.post(f"/api/jobs/{urllib.parse.quote(name)}/run", make_jwt())  # as the page encodes it
+            self.assertEqual(status, 200, d)
+            self.assertEqual(orch.get_run(self.con, d["run_id"])["job_name"], name)
+        self.assertEqual([a[2] for a in self.audit()], ["#1 Pending", "#2 Pending"])
+        self.assertEqual([a["target"] for a in reversed(orch.list_web_audit(self.con))], ["backup db", "รายงาน ประจำวัน"])
 
     def test_viewer_is_refused_and_audited(self):
         rid, _ = orch.web_enqueue(self.con, "a", OP)

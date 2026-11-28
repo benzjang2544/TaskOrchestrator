@@ -212,6 +212,7 @@ CREATE TABLE IF NOT EXISTS screen_helper (
 
 1. operator เปิดดูภาพสด → เว็บเรียก `screen_watch(con, queue, email)` ใน `orch.py` ซึ่งตั้ง `watch_until = now + 30s`
    และบันทึก `web_audit` action `screen` เฉพาะตอนเริ่มดูรอบใหม่ (ตอนที่ `watch_until` เดิมหมดอายุแล้ว) ไม่ใช่ทุกเฟรม
+   (แก้หลังรีวิว 2026-11-28: operator คนที่สองที่เข้ามาดูระหว่างที่คนแรกดูอยู่ก็ถูกบันทึกด้วย ดู TECHNICAL §7)
 2. helper เห็นว่า `watch_until > now` **และ**คิวมี run ที่ `Running` อยู่ → เปิด
    `ffmpeg -f gdigrab -framerate 0.5 -i desktop -vf scale=1280:-2 -q:v 8 -update 1 -atomic_writing 1 screen/<queue>.jpg`
    (เขียนไฟล์ใหม่แล้วเปลี่ยนชื่อทับ เว็บจึงไม่อ่านได้ไฟล์ที่เขียนไม่ครึ่ง)

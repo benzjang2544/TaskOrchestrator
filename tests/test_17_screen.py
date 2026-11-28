@@ -288,21 +288,25 @@ class TestVideoFiles(VideoCase):
         for status in ("Failed", "Dead", "Succeeded", "Cancelled", "Skipped", "Pending", "Running"):
             rids[status] = run("ui", status)
             self._file(f"run-{rids[status]}-1.rec.mp4")
-        other = run("q2", "Succeeded")
-        self._file(f"run-{other}-1.rec.mp4")  # another queue's helper decides this one
+        # another queue whose helper is gone (uninstalled, -Screen dropped): its files are decided too
+        other_done, other_dead, other_running = run("q2", "Succeeded"), run("q2", "Dead"), run("q2", "Running")
+        for rid in (other_done, other_dead, other_running):
+            self._file(f"run-{rid}-1.rec.mp4")
         self._file("run-999-1.rec.mp4")  # run pruned
         self._file("notes.txt")
-        orch.settle_videos(self.con, "ui")
+        orch.settle_videos(self.con)
         self.assertEqual(self.videos_of(rids["Failed"]), [f"run-{rids['Failed']}-1.mp4"])
         self.assertEqual(self.videos_of(rids["Dead"]), [f"run-{rids['Dead']}-1.mp4"])
         for status in ("Succeeded", "Cancelled", "Skipped", "Pending"):
             self.assertEqual(self.videos_of(rids[status]), [], status)
         self.assertEqual(self.videos_of(rids["Running"]), [f"run-{rids['Running']}-1.rec.mp4"])
-        self.assertEqual(self.videos_of(other), [f"run-{other}-1.rec.mp4"])
+        self.assertEqual(self.videos_of(other_done), [])
+        self.assertEqual(self.videos_of(other_dead), [f"run-{other_dead}-1.mp4"])
+        self.assertEqual(self.videos_of(other_running), [f"run-{other_running}-1.rec.mp4"])  # being recorded
         self.assertEqual(self.videos_of(999), [])
         self.assertTrue(os.path.exists(os.path.join(self.videos, "notes.txt")))
         self.assertIn(f"screen recording kept: run-{rids['Dead']}-1.mp4", self.log_lines(rids["Dead"]))
-        orch.settle_videos(self.con, "ui")  # idempotent: kept files are not logged again
+        orch.settle_videos(self.con)  # idempotent: kept files are not logged again
         self.assertEqual(sum("screen recording kept" in m for m in self.log_lines(rids["Dead"])), 1)
 
     def test_expire_by_age_and_pruned_run(self):
@@ -311,9 +315,12 @@ class TestVideoFiles(VideoCase):
         old = self._file(f"run-{rid}-1.mp4", age_days=8)
         fresh = self._file(f"run-{rid}-2.mp4", age_days=6)
         orphan = self._file("run-999-1.mp4")
-        recording = self._file(f"run-{rid}-3.rec.mp4", age_days=30)  # undecided: settle_videos owns it
-        self.assertEqual(orch.expire_videos(self.con, 7), 2)
-        self.assertEqual([os.path.exists(p) for p in (old, fresh, orphan, recording)], [False, True, False, True])
+        running = self.running_run()
+        recording = self._file(f"run-{running}-1.rec.mp4", age_days=30)  # still being recorded: never expired
+        stale_rec = self._file("run-998-1.rec.mp4", age_days=8)  # undecided and older than the retention
+        self.assertEqual(orch.expire_videos(self.con, 7), 3)
+        self.assertEqual([os.path.exists(p) for p in (old, fresh, orphan, recording, stale_rec)],
+                         [False, True, False, True, False])
         self.assertEqual(orch.expire_videos(self.con, 7), 0)
 
     def test_parts_sort_numerically(self):
@@ -433,6 +440,13 @@ class TestScreenWatch(DBTestCase):
         orch.screen_watch(self.con, "ui", "op@example.com")
         self.assertEqual(len(self.screen_audits()), 2)
         self.assertTrue(orch.screen_helper_states(self.con)[0]["watching"])
+
+    def test_each_operator_watching_is_audited(self):
+        orch.set_web_user(self.con, "op2@example.com", "operator")
+        orch.screen_watch(self.con, "ui", "op@example.com")
+        orch.screen_watch(self.con, "ui", "op2@example.com")  # joins while the first watch is still on
+        orch.screen_watch(self.con, "ui", "op@example.com")
+        self.assertEqual(sorted(a["email"] for a in self.screen_audits()), ["op2@example.com", "op@example.com"])
 
     def test_viewer_is_denied_and_audited(self):
         with self.assertRaisesRegex(orch.OrchError, "operator role required"):

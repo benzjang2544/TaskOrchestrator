@@ -217,7 +217,9 @@ index: `(queue, status, priority, scheduled_at, id)` สำหรับการ
 ทั้งสองตัวตรวจกฎและเขียน `web_audit` ใน transaction เดียวกัน คำสั่งที่ถูกปฏิเสธจะบันทึก `denied` แล้ว raise `OrchError`
 - `web_enqueue(con, name, email)`: ต้องเป็น `operator` และงานต้อง `remote_run=1` และ `enabled=1` จากนั้นเข้าคิวด้วย trigger `web` (ข้าม dedup)
 - `web_cancel(con, run_id, email)`: ต้องเป็น `operator` ยกเลิกได้ทุกงานโดยไม่ดู `remote_run` เพราะการยกเลิกไม่ได้สั่งรันอะไรใหม่
-  โดย `error` ของ run จะเป็น `cancelled by <email>`
+  โดย `error` ของ run จะเป็น `cancelled by web`
+- อีเมลของคนสั่งอยู่ใน `web_audit` เท่านั้น ส่วน run data (`run_log` = `queued from web`, `job_run.error` = `cancelled by web`) ไม่มีอีเมล
+  เพราะ viewer และเว็บแบบ `--no-auth` อ่าน run data ได้ (แก้หลังรีวิว Phase 2 เมื่อ 2026-11-28 เดิมเขียนอีเมลลงไปด้วย)
 
 ## 7. Engine
 
@@ -272,19 +274,23 @@ helper เป็นโปรเซสแยกที่รันใน session �
   ถ้า helper ตายหรือถูก kill ffmpeg ก็ตายตาม ถ้าดิสก์ว่างน้อยกว่า `VIDEO_MIN_FREE_MB` จะไม่อัดและเขียน WARN ลง log ของ run ครั้งเดียว
 - **หยุด:** เมื่อ run นั้นไม่ได้อยู่ในสถานะ `Running` แล้ว helper จะส่ง `q` ทาง stdin ให้ ffmpeg (ffmpeg ปิดไฟล์ให้เรียบร้อย) และรอ `VIDEO_STOP_GRACE`
   ถ้ายังไม่จบจะ `kill_tree` จากนั้นเรียก `settle_videos`
-- **ตัดสิน (`settle_videos`):** ไฟล์ `.rec.mp4` ของ run ในคิวนี้ที่จบแล้ว ถ้าสถานะเป็น `Failed`/`Dead` จะเปลี่ยนชื่อเป็น `.mp4`
+- **ตัดสิน (`settle_videos`):** ไฟล์ `.rec.mp4` ของ run ที่จบแล้ว **ทุกคิว** ถ้าสถานะเป็น `Failed`/`Dead` จะเปลี่ยนชื่อเป็น `.mp4`
   และเพิ่ม log ของ run ว่า `screen recording kept: run-<id>-<n>.mp4` ถ้าเป็นสถานะอื่น (`Succeeded`, `Cancelled`, `Skipped`, กลับเป็น `Pending`)
-  หรือ run ถูก prune ไปแล้ว จะลบไฟล์ ส่วนไฟล์ของ run ที่ยัง `Running` และไฟล์ของคิวอื่นจะไม่แตะ
+  หรือ run ถูก prune ไปแล้ว จะลบไฟล์ ส่วนไฟล์ของ run ที่ยัง `Running` จะไม่แตะ (อาจกำลังถูกอัดโดย helper ของคิวนั้น)
+  helper คิวไหนก็ตัดสินไฟล์ของคิวอื่นได้ เพราะ run id ไม่ซ้ำกันข้ามคิว ไฟล์ของคิวที่ helper ไม่กลับมาอีก (ถอนการติดตั้ง หรือติดตั้งใหม่โดยไม่ใส่ `-Screen`)
+  จึงไม่ค้าง ถ้า helper สองตัวตัดสินไฟล์เดียวกันพร้อมกัน ตัวที่ช้ากว่าจะเห็นว่าไฟล์หายไปแล้วและข้ามไปเฉยๆ
   ไฟล์ที่ตัดสินแล้วไม่มี `.rec` จึงไม่ถูกตัดสินหรือ log ซ้ำ
 - **helper เริ่มใหม่ระหว่างที่ run ยังรัน:** ไฟล์ส่วนเดิมยังเป็น `.rec.mp4` และ helper ตัวใหม่อัดส่วนถัดไป (`<n>+1`)
   เมื่อ run จบ ทุกส่วนถูกตัดสินพร้อมกัน ส่วนไฟล์ที่ helper ตัวเก่าทิ้งไว้ของ run ที่จบไปแล้ว จะถูกตัดสินตอน helper ตัวใหม่เริ่ม
 - **ffmpeg จบเอง** (error เช่นจับหน้าจอไม่ได้ หรืออัดจนครบ `-t`): helper เขียน WARN ลง `logs/screen-<queue>.log` และไม่เปิดใหม่สำหรับ run เดิม
   (ไม่อย่างนั้นจะเปิด ffmpeg ซ้ำทุกวินาที) ไฟล์ที่ได้ยังถูกตัดสินตามสถานะของ run ตามปกติ
 - **ลบตามอายุ (`expire_videos`):** ตอนเริ่มและทุก `VIDEO_EXPIRE_EVERY` ลบไฟล์ `.mp4` ที่ไม่ได้แก้ไขนานกว่า `ORCH_VIDEO_DAYS` (ค่าเริ่มต้น 7 วัน)
-  หรือไฟล์ของ run ที่ถูก prune แล้ว
+  หรือไฟล์ของ run ที่ถูก prune แล้ว และลบไฟล์ `.rec.mp4` ที่เก่ากว่ากำหนดเดียวกันด้วย เว้นแต่ run ของไฟล์นั้นยัง `Running`
 - **ภาพสด (F5):** เว็บ (B4) เรียก `screen_watch(con, queue, email)` ทุกครั้งที่หน้าเว็บขอภาพ ฟังก์ชันนี้รับเฉพาะ operator
   (viewer ได้ `OrchError` และมีแถว `denied` ใน `web_audit`) และตั้ง `screen_helper.watch_until = now + LIVE_WATCH_SEC`
-  แถว `web_audit` action `screen` จะถูกบันทึกเฉพาะตอนเริ่มดูรอบใหม่ (`watch_until` เดิมว่างหรือหมดอายุแล้ว) ไม่ใช่ทุกเฟรม
+  แถว `web_audit` action `screen` ไม่ได้ถูกบันทึกทุกเฟรม แต่บันทึกเมื่อ (1) เริ่มดูรอบใหม่ (`watch_until` ของคิวว่างหรือหมดอายุแล้ว) หรือ
+  (2) operator คนนี้ยังไม่มีแถว `screen` ของคิวนี้ใน `LIVE_WATCH_SEC` ล่าสุด ข้อ 2 ทำให้คนที่สองที่เข้ามาดูระหว่างที่คนแรกดูอยู่ถูกบันทึกด้วย
+  ไม่มีตารางเก็บสถานะต่อคน จึงมีผลข้างเคียงคือระหว่างที่ดูพร้อมกัน คนที่เข้ามาทีหลังจะมีแถวเพิ่มประมาณทุก `LIVE_WATCH_SEC`
   ถ้าคิวไม่มีแถว helper จะไม่เขียนอะไรเลย และคืนค่า `{helper_running, job_running}` ให้เว็บใช้บอกสถานะ
 - `LiveView.tick()` เปิด ffmpeg (`live_command`: gdigrab 0.5 fps, ย่อเป็นกว้าง 1280 px, `-update 1 -atomic_writing 1`) เขียนไปที่ `screen/<queue>.jpg`
   เฉพาะตอนที่ `watch_until > now` **และ**คิวมี run ที่ `Running` อยู่ ถ้าเงื่อนไขข้อใดข้อหนึ่งไม่เป็นจริงแล้ว จะหยุด ffmpeg ด้วย `q` และลบภาพ
@@ -431,7 +437,9 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 - `AccessVerifier`: รับเฉพาะ `RS256`, ตรวจลายเซ็น PKCS#1 v1.5 + SHA-256 ด้วย `pow(sig, e, n)` แล้วเทียบทั้งก้อนด้วย `hmac.compare_digest`,
   `aud` ต้องมี `ORCH_WEB_AUD`, `iss` = `https://<team>`, `exp`/`nbf` เผื่อเวลาคลาด `CLOCK_SKEW` = 60 วินาที, ต้องมี `email`, token ไม่เกิน `MAX_TOKEN` = 8 KB
 - key ของทีมดึงจาก `https://<team>/cdn-cgi/access/certs` เก็บไว้ `KEYS_TTL` = 1 ชั่วโมง และเจอ `kid` ที่ไม่รู้จักจะดึงใหม่ได้ไม่ถี่กว่า `KEYS_MIN_REFETCH` = 60 วินาที
-  ถ้ายังไม่เคยดึงได้เลยตอบ 503 ถ้าเคยดึงได้แล้วใช้ key เดิมต่อ
+  ถ้ายังไม่เคยดึงได้เลยตอบ 503 (ครั้งแรกนี้ทุก request รอผลการดึงใน lock เพราะยังไม่มี key ให้ใช้)
+  ส่วนการดึงใหม่หลังจากนั้นทำ**นอก lock** และลองได้ครั้งเดียวต่อ `KEYS_MIN_REFETCH` ไม่ว่าจะสำเร็จหรือล้มเหลว ระหว่างที่ดึงหรือดึงไม่สำเร็จ
+  request อื่นใช้ key เดิมต่อ ถ้า Cloudflare มีปัญหา เว็บจึงไม่ค้างรอ timeout 10 วินาทีทุก request (แก้หลังรีวิว Phase 2 เมื่อ 2026-11-28)
 - role มาจาก `web_role(email)` ส่วนการตรวจว่าเป็น operator และการบันทึก `denied` ทำใน `web_enqueue`/`web_cancel` (`permission denied` → 403, `not found` → 404, อื่น ๆ → 400)
 - GET `/`, `/app.js`, `/app.css`, `/api/state`, `/api/runs/<id>/logs?after=<log_id>` (สูงสุด `MAX_LOG_LINES` = 500 บรรทัด, `more` บอกว่ายังมีต่อ)
 - POST `/api/jobs/<name>/run`, `/api/runs/<id>/cancel`: body ไม่เกิน `MAX_BODY` = 4 KB, ต้องมี `X-Orch-Request: 1` และ `Origin` (ถ้ามี) ต้องตรงกับ `Host` แล้วจึงตรวจ role
@@ -447,6 +455,8 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
     ไฟล์ `.rec.mp4` ที่ยังไม่ได้ตัดสินจะไม่ถูกส่ง (404) audit `video` บันทึกครั้งแรกที่แต่ละอีเมลขอแต่ละไฟล์ (เครื่องเล่นส่ง Range หลายครั้งต่อการดูหนึ่งครั้ง)
   - Range: `byte_range` รับ `bytes=a-b`, `bytes=a-`, `bytes=-n` แบบช่วงเดียว ตอบ 206 + `Content-Range` ถ้าเริ่มเลยท้ายไฟล์ตอบ 416 + `Content-Range: bytes */<size>`
     ส่วน Range ที่อ่านไม่ออกหรือมีหลายช่วงจะถูกมองข้าม และส่งทั้งไฟล์ (200) ตามที่ RFC 9110 อนุญาต ไฟล์ถูกส่งเป็นก้อนละ `FILE_CHUNK` = 64 KB ไม่โหลดทั้งไฟล์เข้าหน่วยความจำ
+    ไฟล์เปิด**ก่อน**ส่ง header และใช้ขนาดจากไฟล์ที่เปิดอยู่ (`fstat`) ถ้า `expire_videos` ลบไปแล้วจะตอบ 404 ปกติ (เดิมส่ง header ไปก่อนแล้วจึงเปิดไฟล์ response จึงเสีย)
+    ไฟล์ว่าง (0 byte) ที่ขอแบบ Range ได้ 416 + `bytes */0` ระหว่างที่ส่งไฟล์อยู่ Windows จะลบไฟล์นั้นไม่ได้ `expire_videos` จึงลองใหม่ในรอบถัดไป
   - หน้าเว็บ: ส่วน "หน้าจอสด" ขอภาพทุก 2 วินาทีด้วย `fetch` แล้วแสดงผ่าน blob URL และหยุดขอเมื่อกดปิดหรือแท็บถูกซ่อน เครื่องจึงหยุดจับภาพภายใน 30 วินาที
     ปุ่ม "วิดีโอ <n>" ในตาราง "ล่าสุด" เปิด `<video>` ที่ชี้ไปที่ endpoint ข้างบน
 - log: `logs/web.log` ข้าง DB บรรทัดละ IP, method, path (ไม่มี query string), status, อีเมล ไม่บันทึก header หรือ cookie
@@ -502,6 +512,9 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
    เพื่อให้ไฟล์ข้างในสืบทอดอย่างเดียว เหตุผล: โฟลเดอร์ใหม่ใต้ `C:\` สืบทอด `Authenticated Users: Modify` มา ทำให้ผู้ใช้ทั่วไปแก้ `orch.py`
    หรือเพิ่มงานใน `orch.db` ให้ engine แบบ boot รันในนาม SYSTEM ได้ (privilege escalation) ผลข้างเคียงคือผู้ใช้ที่ไม่มีสิทธิ์เขียนเปิด DB ไม่ได้
    (SQLite WAL ต้องเขียนไฟล์ `-shm` แม้แค่อ่าน) `uninstall` ไม่คืนสิทธิ์เดิม ทดสอบใน `test_11_install.test_install_acl`
+   จากนั้น `Set-PrivateAcl` สร้าง `videos` และ `screen` แล้วตัดสิทธิ์อ่านของ Users ออก (เหลือ SYSTEM, Administrators = F, writers = M)
+   เพราะวิดีโอและภาพสดอาจมีข้อมูลลูกค้า และต้องดูผ่านเว็บที่ตรวจสิทธิ์และบันทึก audit เท่านั้น ต้องรันทุกครั้งหลัง `Set-InstallAcl`
+   เพราะ `/reset /T` ทำให้โฟลเดอร์ลูกกลับไปสืบทอดสิทธิ์ ทดสอบใน `test_11_install.test_private_acl_for_videos_and_screen`
 5. `init` ซึ่งสร้าง DB ใหม่หรือ migrate schema เดิม
 6. `install-startup --apply` ซึ่งใช้ `-Force` จึงแทนที่ task เดิมและ task กลับเป็น enabled จากนั้น `Start-ScheduledTask`
    แบบ logon จะส่ง `--user` เสมอ ค่าคือ `-User` หรือ `Get-SessionUser` (เจ้าของ `explorer.exe` ใน session เดียวกับ setup)

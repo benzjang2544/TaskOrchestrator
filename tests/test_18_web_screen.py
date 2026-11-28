@@ -124,6 +124,23 @@ class TestVideoEndpoint(WebScreenCase):
         self.assertEqual(self.req(self.url, headers={"Range": "bytes=0-1,4-5"})[0], 200)  # several ranges: whole file
         self.assertEqual(len(self.audit("video")), 1)  # many requests while playing, one audit row
 
+    def test_file_gone_before_it_is_opened_gives_a_clean_404(self):
+        from unittest import mock
+        gone = os.path.join(orch.videos_dir(), "run-999-1.mp4")  # expire_videos deleted it after web_video
+        with mock.patch.object(orch, "web_video", return_value=gone):
+            status, h, body = self.req(self.url, headers={"Range": "bytes=0-9"})
+        self.assertEqual(status, 404)
+        self.assertEqual(h["Content-Type"], "application/json; charset=utf-8")
+        self.assertIn("not found", json.loads(body)["error"])
+
+    def test_empty_file(self):
+        with open(os.path.join(orch.videos_dir(), f"run-{self.rid}-1.mp4"), "wb"):
+            pass  # ffmpeg killed before its first fragment
+        self.assertEqual(self.req(self.url)[:3:2], (200, b""))
+        for rng in ("bytes=-4", "bytes=0-"):
+            status, h, _ = self.req(self.url, headers={"Range": rng})
+            self.assertEqual((status, h["Content-Range"]), (416, "bytes */0"), rng)
+
     def test_refusals_and_missing(self):
         self.assertEqual(self.req(self.url, email=VIEW)[0], 403)
         self.assertEqual(self.audit("denied")[0]["target"], f"run-{self.rid}-1.mp4")
@@ -178,3 +195,5 @@ class TestByteRange(DBTestCase):
         for bad in ("bytes=10-", "bytes=-0"):
             with self.assertRaises(orch_web.HttpError):
                 br(bad, 10)
+        with self.assertRaises(orch_web.HttpError):
+            br("bytes=-4", 0)  # nothing to send: not "bytes 0--1/0"

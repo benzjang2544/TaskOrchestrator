@@ -110,22 +110,34 @@ class AccessVerifier:
         self._clock = clock
         self._keys: dict = {}
         self._fetched_at = None
+        self._next_try = 0.0  # no refresh attempt before this, whoever asks (back-off after any attempt)
         self._lock = threading.Lock()
 
     def _key(self, kid: str):
         with self._lock:
             now = self._clock()
-            stale = self._fetched_at is None or now - self._fetched_at > KEYS_TTL
-            unknown = kid not in self._keys and (self._fetched_at is None or now - self._fetched_at > KEYS_MIN_REFETCH)
-            if stale or unknown:
+            if self._fetched_at is None:  # nothing cached: every request needs these keys, so wait for them
                 try:
-                    self._keys = self._fetch()
-                    self._fetched_at = now
+                    self._keys, self._fetched_at = self._fetch(), now
+                    self._next_try = now + KEYS_MIN_REFETCH
                 except Exception as e:
                     orch.log.warning("web: cannot fetch Access signing keys: %s", e)
-                    if self._fetched_at is None:
-                        raise HttpError(503, "cannot fetch Cloudflare Access signing keys") from None
+                    raise HttpError(503, "cannot fetch Cloudflare Access signing keys") from None
+                return self._keys.get(kid)
+            due = now - self._fetched_at > KEYS_TTL or kid not in self._keys
+            if not due or now < self._next_try:
+                return self._keys.get(kid)
+            self._next_try = now + KEYS_MIN_REFETCH  # one attempt per minute even while the fetch fails
+        # Refresh outside the lock: other requests keep using the cached keys meanwhile, and a slow or
+        # failing certs endpoint (10 s timeout) never stalls them.
+        try:
+            keys = self._fetch()
+        except Exception as e:
+            orch.log.warning("web: cannot refresh Access signing keys (using the cached ones): %s", e)
             return self._keys.get(kid)
+        with self._lock:
+            self._keys, self._fetched_at = keys, now
+            return keys.get(kid)
 
     def verify(self, token: str) -> str:
         """Return the signed-in email, or raise HttpError(401)."""
@@ -236,7 +248,7 @@ def byte_range(header: str | None, size: int) -> tuple[int, int] | None:
     if not m or not (m[1] or m[2]):
         return None
     if not m[1]:  # suffix: the last N bytes
-        if int(m[2]) == 0:
+        if int(m[2]) == 0 or size == 0:
             raise HttpError(416, "range not satisfiable")
         return max(0, size - int(m[2])), size - 1
     first = int(m[1])
@@ -248,10 +260,11 @@ def byte_range(header: str | None, size: int) -> tuple[int, int] | None:
 
 
 class FileBody:
-    """A response body streamed from a file: bytes `first`..`last` (inclusive)."""
+    """A response body streamed from an already open file: bytes `first`..`last` (inclusive). The file is
+    opened before any header is sent, so a file deleted meanwhile is a clean 404, not a broken response."""
 
-    def __init__(self, path: str, first: int, last: int):
-        self.path, self.first, self.last = path, first, last
+    def __init__(self, f, first: int, last: int):
+        self.f, self.first, self.last = f, first, last
 
 
 def run_logs(con, run_id: int, after: int) -> dict:
@@ -297,23 +310,23 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _send_file(self, status: int, body: FileBody, ctype: str, headers: dict) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(body.last - body.first + 1))
-        for k, v in {**SECURITY_HEADERS, **headers}.items():
-            self.send_header(k, v)
-        self.end_headers()
-        if self.command == "HEAD":
-            return
-        left = body.last - body.first + 1
-        try:
-            with open(body.path, "rb") as f:
+        with body.f as f:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(body.last - body.first + 1))
+            for k, v in {**SECURITY_HEADERS, **headers}.items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            left = body.last - body.first + 1
+            try:
                 f.seek(body.first)
                 while left > 0 and (chunk := f.read(min(FILE_CHUNK, left))):
                     self.wfile.write(chunk)
                     left -= len(chunk)
-        except ConnectionError:
-            pass  # players drop connections when they seek or have buffered enough
+            except ConnectionError:
+                pass  # players drop connections when they seek or have buffered enough
 
     def _json(self, status: int, data, headers: dict | None = None) -> None:
         self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8",
@@ -424,16 +437,21 @@ class Handler(BaseHTTPRequestHandler):
             raise _http_error(e) from None
         finally:
             con.close()
-        size = os.path.getsize(path)
+        try:
+            f = open(path, "rb")  # before any header: expire_videos may have deleted it since web_video
+        except FileNotFoundError:
+            raise HttpError(404, f"video {os.path.basename(path)} not found") from None
+        size = os.fstat(f.fileno()).st_size  # the size of what we send, not of a path that may change
         headers = {"Accept-Ranges": "bytes"}
         try:
             rng = byte_range(self.headers.get("Range"), size)
         except HttpError:
+            f.close()
             return 416, None, {"error": "range not satisfiable"}, {**headers, "Content-Range": f"bytes */{size}"}
         if rng is None:
-            return 200, "video/mp4", FileBody(path, 0, size - 1), headers
+            return 200, "video/mp4", FileBody(f, 0, size - 1), headers
         headers["Content-Range"] = f"bytes {rng[0]}-{rng[1]}/{size}"
-        return 206, "video/mp4", FileBody(path, *rng), headers
+        return 206, "video/mp4", FileBody(f, *rng), headers
 
     def _route_post(self, email, role):
         path = urlsplit(self.path).path
@@ -455,7 +473,7 @@ class Handler(BaseHTTPRequestHandler):
         con = orch.connect()
         try:
             if run_m:
-                rid, st = orch.web_enqueue(con, run_m.group(1), email)
+                rid, st = orch.web_enqueue(con, unquote(run_m.group(1)), email)  # the page sends encodeURIComponent
                 return 200, None, {"run_id": rid, "status": st}
             return 200, None, {"result": orch.web_cancel(con, int(cancel_m.group(1)), email)}
         except orch.OrchError as e:

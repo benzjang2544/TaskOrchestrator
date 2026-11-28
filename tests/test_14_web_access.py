@@ -65,7 +65,8 @@ class TestWebAccess(DBTestCase):
         rid2, status2 = orch.web_enqueue(self.con, "allowed", OP)  # bypasses dedup like manual
         self.assertEqual((status, status2), ("Pending", "Pending"))
         self.assertEqual(self.run_row(rid)["trigger"], "web")
-        self.assertIn(OP, orch.get_logs(self.con, rid)[0]["message"])
+        # who queued it is in web_audit only: run data is shown to every viewer
+        self.assertEqual(orch.get_logs(self.con, rid)[0]["message"], "queued from web")
         a = self.audit()
         self.assertEqual([x[1] for x in a], ["denied"] * 4 + ["run", "run"])
         self.assertIn("operator role required", a[0][3])
@@ -78,7 +79,7 @@ class TestWebAccess(DBTestCase):
             orch.web_cancel(self.con, rid, VIEW)
         self.assertEqual(self.status(rid), "Pending")
         self.assertEqual(orch.web_cancel(self.con, rid, OP), "Cancelled")
-        self.assertEqual(self.run_row(rid)["error"], f"cancelled by {OP}")
+        self.assertEqual(self.run_row(rid)["error"], "cancelled by web")  # the email stays in web_audit
         with self.assertRaises(orch.OrchError):
             orch.web_cancel(self.con, rid, OP)  # already finished
         rid2, _ = orch.enqueue(self.con, "local")
@@ -86,6 +87,8 @@ class TestWebAccess(DBTestCase):
         self.assertEqual(orch.web_cancel(self.con, rid2, OP), "cancel requested")
         self.assertEqual(self.run_row(rid2)["cancel_requested"], 1)
         self.assertEqual([x[1] for x in self.audit()], ["denied", "cancel", "denied", "cancel"])
+        for r in (rid, rid2):  # viewers read run logs: no operator email in them
+            self.assertFalse([l for l in orch.get_logs(self.con, r) if OP in l["message"]])
 
     def test_local_cancel_unchanged(self):
         orch.create_job(self.con, "a", "command", CMD)

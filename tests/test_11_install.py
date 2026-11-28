@@ -201,6 +201,42 @@ class TestSetupScripts(DBTestCase):
         with open(os.path.join(d, "orch.db"), "a") as f:  # the setup account can still write
             f.write("y")
 
+    def test_private_acl_for_videos_and_screen(self):
+        # videos\ and screen\ may show customer data: only SYSTEM, Administrators and the writers (the logon
+        # engine's user, whose screen helper writes them); plain Users must not even read them
+        d = os.path.join(self.tmp, "inst")
+        os.makedirs(os.path.join(d, "videos"))
+        with open(os.path.join(d, "videos", "run-1-1.mp4"), "w") as f:
+            f.write("x")
+        script = os.path.join(ROOT, "setup.ps1")
+        paths = [d, os.path.join(d, "videos"), os.path.join(d, "videos", "run-1-1.mp4"), os.path.join(d, "screen")]
+        ps = ("$ErrorActionPreference = 'Stop'; $e = $null; "
+              f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{script}', [ref]$null, [ref]$e); "
+              "foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) "
+              "{ if ('Invoke-Exe', 'Set-InstallAcl', 'Set-PrivateAcl' -contains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) } }; "
+              "$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name; "
+              f"Set-InstallAcl '{d}' @($me); "
+              f"foreach ($sub in 'videos', 'screen') {{ Set-PrivateAcl (Join-Path '{d}' $sub) @($me) }}; "
+              "foreach ($p in @(" + ", ".join(f"'{p}'" for p in paths) + ")) { "
+              "(Get-Acl $p).Access | ForEach-Object { '{0}|{1}|{2}' -f $p, $_.IdentityReference.Translate("
+              "[Security.Principal.SecurityIdentifier]).Value, $_.FileSystemRights } }; "
+              "'ME|' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = [l.split("|") for l in r.stdout.splitlines() if "|" in l]
+        me = next(l[1] for l in lines if l[0] == "ME")
+        sids = {p: {sid for q, sid, _ in (l for l in lines if l[0] != "ME") if q == p} for p in paths}
+        self.assertIn("S-1-5-32-545", sids[d])  # the install folder itself stays readable (Phase 1)
+        for p in paths[1:]:
+            self.assertNotIn("S-1-5-32-545", sids[p], p)  # Users
+            self.assertNotIn("S-1-5-11", sids[p], p)  # Authenticated Users
+            self.assertTrue({"S-1-5-18", "S-1-5-32-544", me} <= sids[p], (p, sids[p]))
+        with open(os.path.join(d, "videos", "run-1-1.mp4"), "a") as f:  # the writer can still write
+            f.write("y")
+        again = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                               timeout=120)  # setup runs again on every update: no error
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+
     def run_setup_functions(self, names, body):
         """Load setup.ps1's own functions `names` (from the script's AST) and run `body`; returns stdout lines."""
         script = os.path.join(ROOT, "setup.ps1")

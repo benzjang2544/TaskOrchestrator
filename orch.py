@@ -874,7 +874,7 @@ def web_enqueue(con, name: str, email: str) -> tuple[int, str]:
         else:
             reason = None
             rid, status = _enqueue(con, job, "web")
-            add_log(con, rid, "INFO", f"queued from web by {email}")
+            add_log(con, rid, "INFO", "queued from web")  # who: web_audit only (viewers read run logs)
             _web_audit(con, email, "run", name, f"#{rid} {status}")
         if reason:
             _web_audit(con, email, "denied", name, f"run: {reason}")
@@ -890,7 +890,7 @@ def web_cancel(con, run_id: int, email: str) -> str:
             reason = "permission denied: operator role required"
         else:
             try:
-                result, reason = _cancel_run(con, run_id, by=email), None
+                result, reason = _cancel_run(con, run_id, by="web"), None  # the email goes to web_audit only
                 _web_audit(con, email, "cancel", run_id, result)
             except OrchError as e:
                 reason = str(e)
@@ -1735,15 +1735,16 @@ def _remove_file(path: str) -> bool:
         return False
 
 
-def settle_videos(con, queue: str) -> None:
-    """Decide every undecided recording of `queue`'s finished runs: Failed/Dead keep it (renamed, noted in
-    the run's log), any other status (Succeeded, Cancelled, Skipped, back to Pending) deletes it. A
-    recording whose run is gone (pruned) is deleted too; one whose run is still Running is left alone."""
+def settle_videos(con) -> None:
+    """Decide every undecided recording of a finished run: Failed/Dead keep it (renamed, noted in the run's
+    log), any other status (Succeeded, Cancelled, Skipped, back to Pending) deletes it. A recording whose run
+    is gone (pruned) is deleted too; one whose run is still Running is left alone. Any queue's helper decides
+    any queue's files (run ids are unique), so files of a queue whose helper never comes back are not stranded."""
     for run_id, _n, recording, path in video_files():
         if not recording:
             continue
-        run = con.execute("SELECT queue, status FROM job_run WHERE id=?", (run_id,)).fetchone()
-        if run is not None and (run["queue"] != queue or run["status"] == "Running"):
+        run = con.execute("SELECT status FROM job_run WHERE id=?", (run_id,)).fetchone()
+        if run is not None and run["status"] == "Running":
             continue
         if run is None or run["status"] not in VIDEO_KEEP_STATUSES:
             if _remove_file(path):
@@ -1753,6 +1754,8 @@ def settle_videos(con, queue: str) -> None:
         kept = path[:-len(".rec.mp4")] + ".mp4"
         try:
             os.replace(path, kept)
+        except FileNotFoundError:
+            continue  # another queue's helper decided it first (and logged it)
         except OSError as e:
             log.warning("cannot keep %s (retried later): %s", path, e)
             continue
@@ -1762,17 +1765,20 @@ def settle_videos(con, queue: str) -> None:
 
 
 def expire_videos(con, days: int, now: float | None = None) -> int:
-    """Delete kept videos older than `days` or whose run was pruned. Returns files deleted."""
+    """Delete videos older than `days` or whose run was pruned, kept or still undecided (an undecided file
+    the retention outlived must not stay forever), but never the recording of a Running run. Returns files
+    deleted."""
     cutoff = (time.time() if now is None else now) - days * 86400
     removed = 0
     for run_id, _n, recording, path in video_files():
-        if recording:
-            continue
         try:
             expired = os.path.getmtime(path) < cutoff
         except FileNotFoundError:
             continue
-        if expired or con.execute("SELECT 1 FROM job_run WHERE id=?", (run_id,)).fetchone() is None:
+        run = con.execute("SELECT status FROM job_run WHERE id=?", (run_id,)).fetchone()
+        if recording and (not expired or (run is not None and run["status"] == "Running")):
+            continue  # settle_videos decides it
+        if expired or run is None:
             removed += _remove_file(path)
     return removed
 
@@ -1848,7 +1854,7 @@ class ScreenRecorder:
         if self.run_id is not None and (run is None or run["id"] != self.run_id):
             self.stop()
             self.run_id = None
-            settle_videos(self.con, self.queue)
+            settle_videos(self.con)
         if self.ff is not None and (code := self.ff.exited()) is not None:
             log.warning("ffmpeg recording run #%d exited by itself (code %s), see logs/%s",
                         self.run_id, code, self.ff.log_name)
@@ -1904,8 +1910,10 @@ def live_command(ffmpeg: str, path: str) -> list[str]:
 
 
 def screen_watch(con, queue: str, email: str) -> dict:
-    """An operator looks at the live view of `queue`: keep it on for LIVE_WATCH_SEC more. Audited once per
-    viewing (when the previous watch had expired), not per frame; a viewer's request is denied and audited."""
+    """An operator looks at the live view of `queue`: keep it on for LIVE_WATCH_SEC more. Audited per viewing,
+    not per frame: when the queue's watch had expired (a new viewing), or when this operator has no `screen`
+    row for the queue in the last LIVE_WATCH_SEC (someone else's watch was on; while the two overlap, the
+    joiner gets a row about every LIVE_WATCH_SEC). A viewer's request is denied and audited."""
     with tx(con):
         if web_role(con, email) != "operator":
             _web_audit(con, email, "denied", queue, "screen: permission denied: operator role required")
@@ -1915,7 +1923,10 @@ def screen_watch(con, queue: str, email: str) -> dict:
             now = now_str()
             row = con.execute("SELECT watch_until FROM screen_helper WHERE queue=?", (queue,)).fetchone()
             if row is not None:
-                if not row["watch_until"] or row["watch_until"] <= now:
+                expired = not row["watch_until"] or row["watch_until"] <= now
+                seen = con.execute("SELECT 1 FROM web_audit WHERE action='screen' AND email=? AND target=? AND ts>=?",
+                                   (email, queue, add_seconds(now, -LIVE_WATCH_SEC))).fetchone()
+                if expired or seen is None:
                     _web_audit(con, email, "screen", queue, "live view started")
                 con.execute("UPDATE screen_helper SET watch_until=? WHERE queue=?",
                             (add_seconds(now, LIVE_WATCH_SEC), queue))
@@ -2038,7 +2049,7 @@ def run_screen_helper(queue: str, poll: float = 1.0) -> int:
             try:
                 if last_expire is None or time.monotonic() - last_expire >= VIDEO_EXPIRE_EVERY:
                     last_expire = time.monotonic()
-                    settle_videos(con, queue)  # recordings a previous helper left undecided
+                    settle_videos(con)  # recordings a previous (or another queue's) helper left undecided
                     if expired := expire_videos(con, days):
                         log.info("deleted %d video(s) older than %d days or of pruned runs", expired, days)
                 recorder.tick()

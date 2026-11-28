@@ -72,7 +72,8 @@ class TestWebLocal(DBTestCase):
         status, d = self.get_json(f"/api/runs/{rid}/logs")
         self.assertEqual(status, 200)
         self.assertEqual(d["run"]["id"], rid)
-        self.assertIn("queued from web by op@example.com", [l["message"] for l in d["lines"]])
+        self.assertIn("queued from web", [l["message"] for l in d["lines"]])
+        self.assertNotIn("op@example.com", json.dumps(d))  # the operator's email is in web_audit only
         last = d["lines"][-1]["id"]
         self.assertEqual(self.get_json(f"/api/runs/{rid}/logs?after={last}")[1]["lines"], [])
 
