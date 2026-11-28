@@ -15,7 +15,7 @@ Level: R · ตรวจเมื่อ 2026-11-28 บน branch `phase2-s1-wip`
 - ⚠️ ข้อจำกัดเดิมจาก Phase 1: output ของงานที่พิมพ์ความลับออกมาจะอยู่ใน `run_log` และหน้าเว็บแสดง log ให้ทุกคนที่ผ่าน Access รวมถึง viewer
   การป้องกันคือห้ามให้ Job พิมพ์ความลับ (MANUAL §10.3) **ต้องให้เจ้าของระบบยอมรับ** หรือเปลี่ยนให้ดู log ได้เฉพาะ operator (change request)
 
-## 2. ตรวจสิทธิ์ที่ server ไม่ใช่แค่ซ่อนปุ่ม — ✅ จากโค้ด · ⏳ test HTTP จริง
+## 2. ตรวจสิทธิ์ที่ server ไม่ใช่แค่ซ่อนปุ่ม — ✅ จากโค้ดและ test HTTP จริง · ⏳ UAT
 
 - ทุก request ผ่าน `auth.identify()` ก่อนเข้า route (`Handler._handle`) โหมด access ไม่มี JWT ที่ตรวจผ่าน = 401 ทั้งหน้าเว็บและ API
 - ตรวจ JWT เอง (`AccessVerifier`): รับเฉพาะ `RS256` (กัน `alg=none` และ HS256 ที่ใช้ public key เป็น secret), ลายเซ็น PKCS#1 v1.5 เทียบทั้งก้อน
@@ -24,7 +24,8 @@ Level: R · ตรวจเมื่อ 2026-11-28 บน branch `phase2-s1-wip`
 - role ตรวจใน `orch.py` (`web_enqueue`/`web_cancel`) ไม่ใช่ในหน้าเว็บ ทุกการปฏิเสธบันทึก `denied` และ Job ต้องเปิด `remote_run` บนเครื่องเท่านั้น
 - โหมด `--no-auth` ปฏิเสธ POST ทุกตัวก่อนถึง `orch.py` ถ้าไม่ได้ตั้งค่า Access และไม่ใส่ `--no-auth` เว็บจะไม่ยอมเริ่ม (fail closed)
 - หลักฐาน: `TestVerifier` 6/6 และการเรียก route จริงของ `Handler` 19/19 (โหมด access) + 20/20 (โหมด local) ผ่านด้วย `http.server` จำลอง
-  ⏳ `test_15_web`, `test_16_web_auth` ผ่าน HTTP จริง และ UAT ยิง POST ตรงด้วย JWT ของ viewer (req §9) ยังไม่ได้รัน
+  ✅ `test_15_web`, `test_16_web_auth` ผ่าน HTTP จริง (2026-11-28 เครื่องที่ไม่มี Comodo, commit `ad65b2d`)
+  ⏳ UAT ยิง POST ตรงด้วย JWT ของ viewer จาก Cloudflare จริง (req §9) ยังไม่ได้รัน
 
 ## 3. ตรวจ input ที่ขอบ — ✅
 
