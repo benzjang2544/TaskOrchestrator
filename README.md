@@ -310,8 +310,12 @@ stress test (SPEC §11) เปิด engine 3 คิวพร้อมกัน 
 
 ## สถานะ
 
-Phase 1 ปิดแล้วเมื่อ 2026-10-26 และใช้งานจริงบน Windows แล้ว ข้อที่ยังไม่ได้ทำและเรื่องที่เลื่อนไป Phase 2
-อยู่ใน [docs/TECHNICAL.md §20](docs/TECHNICAL.md#20-เลื่อนไป-phase-2)
+- **Phase 1** ปิดแล้วเมื่อ 2026-10-26 และใช้งานจริงบน Windows แล้ว ข้อที่ยังไม่ได้ทำและเรื่องที่เลื่อนไป Phase 2
+  อยู่ใน [docs/TECHNICAL.md §20](docs/TECHNICAL.md#20-เลื่อนไป-phase-2)
+- **Phase 2** (สั่งงานผ่านเว็บ) เขียนโค้ดเสร็จแล้วเมื่อ 2026-11-28 ทั้ง 2A (เว็บ: ดูสถานะ, สั่งรัน, ยกเลิก ผ่าน Cloudflare Access)
+  และ 2B (วิดีโอของงานที่ล้มเหลวและหน้าจอสดของคิว `ui`) test ทั้งชุดผ่าน (232 test, skip 1) และ `ORCH_STRESS=1` ผ่าน
+  ยังเหลือ: ติดตั้งบนเครื่องจริง, UAT ผ่าน Tunnel จากมือถือ, checklist ด้านบนที่ยังไม่ติ๊ก และ GATE B
+  ดู [docs/design.md](docs/design.md), [docs/runbook.md](docs/runbook.md) และ [docs/security-check.md](docs/security-check.md)
 
 ## License
 
