@@ -1998,10 +1998,15 @@ class LiveView:
 
 
 def run_screen_helper(queue: str, poll: float = 1.0) -> int:
-    check_screen_session(session_id())
-    ffmpeg = find_ffmpeg()
-    days = video_days()
-    log_path = setup_file_logging(f"screen-{re.sub(r'[^A-Za-z0-9_.-]', '_', queue)}")
+    # Log first: under Task Scheduler (pythonw, no console) the log file is the only place a refusal shows.
+    log_path = setup_file_logging(f"screen-{_queue_file_stem(queue)}")
+    try:
+        check_screen_session(session_id())
+        ffmpeg = find_ffmpeg()
+        days = video_days()
+    except OrchError as e:
+        log.error("screen helper for queue %r not started: %s", queue, e)
+        raise
     import socket  # local import, as in run_engine
     host, pid = socket.gethostname(), os.getpid()
     con = connect()
@@ -2255,6 +2260,10 @@ def startup_task_name(queue: str) -> str:
     return f"Orch Engine ({queue})"
 
 
+def screen_task_name(queue: str) -> str:
+    return f"Orch Screen ({queue})"
+
+
 ENGINE_RELAUNCH_MIN = 5
 WEB_TASK_NAME = "Orch Web"
 
@@ -2284,6 +2293,13 @@ def build_web_startup_script(port: int) -> str:
         raise OrchError("--port must be 1-65535")
     return _task_script(f"start the web page on 127.0.0.1:{port} at boot", WEB_TASK_NAME,
                         ["web", "--port", str(port)], "boot")
+
+
+def build_screen_startup_script(queue: str, user: str | None = None) -> str:
+    """PowerShell that registers 'Orch Screen (<queue>)': `orch.py screen --queue Q` at logon of `user`
+    (default: whoever runs the script). Always a logon task: screen capture needs the user's desktop."""
+    return _task_script(f"start the screen helper of queue {queue!r} at logon", screen_task_name(queue),
+                        ["screen", "--queue", queue], "logon", user)
 
 
 def _task_script(title: str, task_name: str, orch_args: list[str], trigger: str, user: str | None = None) -> str:
@@ -2328,10 +2344,16 @@ def _task_script(title: str, task_name: str, orch_args: list[str], trigger: str,
 
 
 def cmd_install_startup(args) -> int:
+    if args.web and args.screen:
+        raise OrchError("--web and --screen are separate tasks: install them one at a time")
     if args.web:
         if args.user or args.trigger not in (None, "boot"):
             raise OrchError("--web always runs as SYSTEM at boot: --trigger logon and --user do not apply")
         script, task_name = build_web_startup_script(args.port), WEB_TASK_NAME
+    elif args.screen:
+        if args.trigger not in (None, "logon"):
+            raise OrchError("--screen always starts at logon: a boot task runs in session 0, which has no desktop")
+        script, task_name = build_screen_startup_script(args.queue, args.user), screen_task_name(args.queue)
     elif not args.trigger:
         raise OrchError("--trigger boot|logon is required (or --web for the web page)")
     else:
@@ -2341,6 +2363,9 @@ def cmd_install_startup(args) -> int:
         print(script)
         if args.web:
             print("# NOTE: needs ORCH_WEB_TEAM and ORCH_WEB_AUD set with setx /M first (docs/MANUAL.md).")
+        elif args.screen:
+            print("# NOTE: needs ffmpeg.exe on that user's PATH or in ORCH_FFMPEG (Orch does not ship it)."
+                  " Refusals go to logs/screen-<queue>.log.")
         elif args.trigger == "boot":
             print("# NOTE: boot tasks run without a user session: never use them for UI automation queues.")
         print(f"# Remove later with: Unregister-ScheduledTask -TaskName {_ps_quote(task_name)} -Confirm:$false")
@@ -2736,10 +2761,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_web)
 
     sp = sub.add_parser("install-startup",
-                        help="register the engine (or --web: the web page) with Windows Task Scheduler (prints by default)")
+                        help="register the engine (or --web: the web page, --screen: the screen helper) with Windows"
+                             " Task Scheduler (prints by default)")
     sp.add_argument("--queue", default="default")
     sp.add_argument("--trigger", choices=("boot", "logon"), help="required for an engine")
     sp.add_argument("--web", action="store_true", help="register 'Orch Web' (SYSTEM, at boot) instead of an engine")
+    sp.add_argument("--screen", action="store_true",
+                    help="register 'Orch Screen (<queue>)' (at logon of --user or of you) instead of an engine")
     sp.add_argument("--port", type=int, default=8765, help="--web: port of the web page")
     sp.add_argument("--user", help="boot: run as this account (asks password); logon: whose logon")
     sp.add_argument("--apply", action="store_true", help="actually register (needs Administrator)")

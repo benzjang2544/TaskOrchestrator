@@ -335,6 +335,7 @@ python orch.py logs 123 --follow              :: ดู log ต่อเนื�
 โหมดนี้สั่งรันหรือยกเลิกไม่ได้ (ปุ่มกดไม่ได้ และ server ตอบ 403)
 ถ้าไม่ใส่ `--no-auth` เว็บต้องได้รับการล็อกอินผ่าน Cloudflare Access (ตั้ง `ORCH_WEB_TEAM` และ `ORCH_WEB_AUD`) แล้วคนที่เป็น operator
 (`orch.py web-user operator EMAIL`) จะสั่งรัน Job ที่เปิด Remote run และยกเลิกงานได้ ขั้นตอนตั้ง Cloudflare ทีละขั้นอยู่ที่ [§9.3](#93-หน้าเว็บจากนอกเครื่อง-cloudflare-tunnel--access)
+operator ยังดูหน้าจอสดของคิว `ui` และวิดีโอของงานที่ล้มเหลวได้ (ปุ่ม **วิดีโอ** ในตาราง "ล่าสุด") ถ้าติดตั้งตัวจับภาพไว้ตาม [§9.4](#94-วิดีโอของงานที่ล้มเหลวและหน้าจอสด-คิว-ui)
 
 **ระดับของบรรทัด log:** `OUT` = output ของงาน, `INFO` = เหตุการณ์ปกติ (เริ่ม/จบ), `WARN` = เหตุการณ์ที่ควรดู (timeout, kill, retry, output ยาวเกินแล้วถูกตัด)
 แต่ละรอบเก็บ output ได้สูงสุด 5,000 บรรทัด และ 2,000 ตัวอักษรต่อบรรทัด
@@ -475,6 +476,41 @@ python orch.py engine --queue default       :: หรือ orch_engine.bat defa
 **ปิดหน้าเว็บ:** `Disable-ScheduledTask 'Orch Web'; Stop-ScheduledTask 'Orch Web'` (PowerShell แบบ Administrator) และปิด Tunnel หรือ Access application
 ใน Cloudflare engine และงานทั้งหมดทำงานต่อตามปกติ ส่วน `uninstall.bat` ลบ task **Orch Web** ให้ด้วย
 
+### 9.4 วิดีโอของงานที่ล้มเหลวและหน้าจอสด (คิว `ui`)
+
+> **Phase 2B ยังไม่ได้ลองกับ ffmpeg จริง:** test อัตโนมัติใช้ ffmpeg ปลอม การลองกับ ffmpeg จริงบนเครื่องที่ล็อกอินอยู่จะทำในขั้น B5
+
+ตัวจับภาพ (`orch.py screen --queue ui`, task **Orch Screen (ui)**) รันใน session ของ user ที่ล็อกอินอยู่คู่กับ engine คิว `ui` โดยไม่ได้แก้ engine
+
+- **วิดีโอ:** อัดหน้าจอทุกครั้งที่คิวมีงานรัน ถ้างานจบเป็น **Failed** หรือ **Dead** จะเก็บไฟล์ไว้ที่ `C:\Orch\videos\run-<id>-<n>.mp4`
+  และ log ของ run จะมีบรรทัด `screen recording kept: ...` ถ้างานจบแบบอื่น (สำเร็จ ยกเลิก หรือกลับเป็น Pending) จะลบไฟล์ทิ้ง
+  วิดีโอที่เก่ากว่า 7 วันจะถูกลบเอง (เปลี่ยนจำนวนวันด้วย `ORCH_VIDEO_DAYS` ข้างล่าง)
+  ถ้าดิสก์ว่างน้อยกว่า 2,000 MB จะไม่อัด และ log ของ run จะมีบรรทัด `screen recording skipped`
+- **หน้าจอสด:** operator กด **ดูหน้าจอสด** บนหน้าเว็บ แล้วจะเห็นภาพหน้าจออัปเดตทุก 2 วินาทีขณะคิวมีงานรัน (ดูอย่างเดียว ควบคุมเครื่องไม่ได้)
+  เมื่อปิดภาพหรือซ่อนแท็บ เครื่องจะหยุดจับภาพภายในประมาณ 30 วินาที และถ้างานจบก่อนจะหยุดทันที
+- **ใครดูได้:** เฉพาะ operator ในโหมดล็อกอิน (§9.3) ส่วน viewer และหน้าเว็บแบบ `--no-auth` จะไม่เห็นทั้งสองอย่าง
+  การดูทุกครั้งถูกบันทึกใน `python orch.py web-user audit` (action `screen` และ `video`)
+
+**ติดตั้ง:**
+1. **ติดตั้ง ffmpeg** (Orch ไม่ได้แถม ffmpeg มาให้ เพราะ build ทั่วไปเป็น license GPL): ล็อกอินเป็น user ของ robot แล้วสั่ง `winget install Gyan.FFmpeg`
+   หรือดาวน์โหลด `ffmpeg.exe` มาเอง แล้วตั้ง path ให้ทั้งเครื่องด้วย `setx /M ORCH_FFMPEG C:\Tools\ffmpeg\bin\ffmpeg.exe` (cmd แบบ Administrator)
+2. ล็อกอินเป็น user ของ robot แล้วรัน **`setup-ui.bat -Screen`** (เท่ากับ `setup.bat -Queue ui -Trigger logon -Screen`)
+   setup จะลงทะเบียน engine คิว `ui` และ task **Orch Screen (ui)** ของ user นั้น แล้วตรวจว่าตัวจับภาพเริ่มทำงาน
+   ถ้าไม่พบ ffmpeg setup จะเตือน แต่ไม่หยุดการติดตั้ง
+3. (ถ้าต้องการ) เปลี่ยนจำนวนวันที่เก็บวิดีโอ: `setx /M ORCH_VIDEO_DAYS 14` แล้ว `Stop-ScheduledTask 'Orch Screen (ui)'; Start-ScheduledTask 'Orch Screen (ui)'`
+
+**ข้อจำกัด:**
+- ถ้าตัดการเชื่อมต่อหรือย่อหน้าต่าง Remote Desktop ภาพที่จับได้อาจเป็นสีดำ (UiPath แบบ Attended ก็ทำงานไม่ได้ในสภาพนี้เช่นกัน)
+- วิดีโออาจเริ่มช้ากว่างานประมาณ 1 วินาที และถ้าตัวจับภาพเริ่มใหม่ระหว่างงาน วิดีโอจะแบ่งเป็นหลายส่วน (`วิดีโอ 1`, `วิดีโอ 2`)
+- วิดีโอและภาพสดอาจมีข้อมูลลูกค้าหรือรหัสผ่านบนจอ ไฟล์อยู่บนเครื่องนี้เท่านั้น และ `tools\backup_db.py` จะไม่ backup โฟลเดอร์ `videos`
+
+**ถ้ามีปัญหา:** ดู `C:\Orch\logs\screen-ui.log` (ตัวจับภาพ เช่น `not started: ffmpeg not found`) และ `C:\Orch\logs\ffmpeg-ui.log` (error ของ ffmpeg)
+- หน้าเว็บขึ้นว่า "ตัวจับภาพของคิวนี้ไม่ทำงาน": task **Orch Screen (ui)** ไม่ได้รัน หรือ user ของ task ยังไม่ได้ล็อกอิน
+- ตัวจับภาพไม่ยอมเริ่มใน session 0: task ถูกตั้งเป็นแบบ boot/SYSTEM ให้ติดตั้งใหม่ด้วย `setup-ui.bat -Screen`
+
+**ปิดวิดีโอและหน้าจอสด:** `Disable-ScheduledTask 'Orch Screen (ui)'; Stop-ScheduledTask 'Orch Screen (ui)'` (ffmpeg หยุดตาม)
+engine และหน้าเว็บทำงานต่อตามปกติ ถ้าไม่ต้องการวิดีโอที่เก็บไว้แล้ว ลบโฟลเดอร์ `C:\Orch\videos` ได้ ส่วน `uninstall.bat` ลบ task นี้ให้ด้วย (แต่ไม่ลบวิดีโอ)
+
 ## 10. การตั้งค่าระบบ
 
 ### 10.1 ตำแหน่งฐานข้อมูล
@@ -498,6 +534,7 @@ python orch.py engine --queue default       :: หรือ orch_engine.bat defa
 ### 10.2 ไฟล์ log
 - log ของแต่ละ run เก็บใน DB ดูด้วย `logs RUN_ID` หรือใน GUI
 - log ของ engine อยู่ที่ `logs\engine-<คิว>.log` ข้างไฟล์ DB (หมุนไฟล์ทุก 5 MB เก็บย้อนหลัง 5 ไฟล์)
+- log ของหน้าเว็บอยู่ที่ `logs\web.log` และ log ของตัวจับภาพอยู่ที่ `logs\screen-<คิว>.log` + `logs\ffmpeg-<คิว>.log` (§9.4)
 
 ### 10.3 ความลับ (connection string) และตัวแปรแวดล้อม
 - ใช้ `--conn env:SALES_DB` แทนการใส่ connection string ตรง ๆ ระบบจะอ่านค่าตัวแปรตอนรันงาน
@@ -728,6 +765,8 @@ engine [--queue Q] [--poll 1.0]         รัน engine ของคิว
 stop-engine [--queue Q] [--wait SEC]    หยุด engine ของคิวอย่างปลอดภัย (งานที่รันอยู่กลับเป็น Pending)
 install-startup --queue Q --trigger boot|logon [--user U] [--apply]
 install-startup --web [--port 8765] [--apply]   ลงทะเบียน task 'Orch Web' (SYSTEM ตอนบูต)
+install-startup --screen --queue Q [--user U] [--apply]   ลงทะเบียน task 'Orch Screen (Q)' (ตอน logon, ต้องมี ffmpeg)
+screen --queue Q [--poll 1.0]           ตัวจับภาพของคิว: วิดีโอของงานที่ล้มเหลว + หน้าจอสด (ต้องรันใน session ที่ล็อกอิน)
 web-user list | operator EMAIL | viewer EMAIL | remove EMAIL   สิทธิ์ของผู้ใช้เว็บ (ไม่อยู่ในรายชื่อ = viewer)
 web-user audit [--limit N]              ดูว่าใครสั่งอะไรจากเว็บ
 web [--no-auth] [--port 8765] [--bind 127.0.0.1]   เปิดหน้าเว็บ (ต้องตั้ง ORCH_WEB_TEAM + ORCH_WEB_AUD หรือใส่ --no-auth = ดูอย่างเดียว)

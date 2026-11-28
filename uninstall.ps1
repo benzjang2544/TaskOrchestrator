@@ -2,8 +2,8 @@
   Orch uninstall (run via uninstall.bat, which asks for Administrator).
 
   Removes what setup.ps1 added for the installation in -InstallDir (default: this script's folder):
-  its engine tasks (after a graceful stop-engine), the GUI shortcuts and the PATH entry.
-  Keeps the folder, orch.db and logs: running setup.bat again brings back every job and its history.
+  its engine tasks (after a graceful stop-engine), its web and screen helper tasks, the GUI shortcuts and the PATH entry.
+  Keeps the folder, orch.db, logs and videos: running setup.bat again brings back every job and its history.
   Only touches tasks/shortcuts that point at this folder (shortcuts whatever their name, so a
   `setup.bat -ShortcutName X` install needs no option here), so other Orch installations are left alone.
   Logs to <InstallDir>\logs\uninstall-<time>.log.
@@ -51,6 +51,21 @@ Write-Host "Orch uninstall: $InstallDir"
 $rc = 0
 try {
     Write-Host ''
+    Write-Host '==> หยุดและลบตัวจับภาพออกจาก Task Scheduler' -ForegroundColor Cyan
+    # Stopping kills its ffmpeg too (kill-on-close Job Object); kept videos stay in videos\
+    $screenQueues = @{}
+    $screenTasks = @(Get-ScheduledTask -TaskName 'Orch Screen (*)' -ErrorAction SilentlyContinue |
+        Where-Object { Refers-ToInstall $_.Actions[0].Arguments })
+    if (-not $screenTasks) { Ok 'ไม่มี task ของโฟลเดอร์นี้' }
+    foreach ($t in $screenTasks) {
+        if ($t.TaskName -match '^Orch Screen \((.*)\)$') { $screenQueues[$Matches[1]] = $true }
+        Disable-ScheduledTask -TaskName $t.TaskName | Out-Null
+        Stop-ScheduledTask -TaskName $t.TaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $t.TaskName -Confirm:$false
+        Ok "ลบ '$($t.TaskName)' แล้ว"
+    }
+
+    Write-Host ''
     Write-Host '==> หยุดและลบ engine ออกจาก Task Scheduler' -ForegroundColor Cyan
     $tasks = @(Get-ScheduledTask -TaskName 'Orch Engine (*)' -ErrorAction SilentlyContinue |
         Where-Object { Refers-ToInstall $_.Actions[0].Arguments })
@@ -66,6 +81,7 @@ try {
         } elseif ($queue -ne 'default') {
             $cmd += ' -Trigger boot'
         }
+        if ($screenQueues.ContainsKey($queue)) { $cmd += ' -Screen' }
         $reinstall += $cmd
         # the task runs pythonw.exe; python.exe next to it shows stop-engine's output here
         $py = Join-Path (Split-Path $t.Actions[0].Execute.Trim('"')) 'python.exe'
@@ -123,7 +139,7 @@ try {
 
     Write-Host ''
     Write-Host '==================== ถอนการติดตั้งเสร็จแล้ว ====================' -ForegroundColor Green
-    Write-Host "  ข้อมูลยังอยู่ที่ $InstallDir (orch.db = งานและประวัติการรัน, logs)"
+    Write-Host "  ข้อมูลยังอยู่ที่ $InstallDir (orch.db = งานและประวัติการรัน, logs, videos = วิดีโอของงานที่ล้มเหลว)"
     Write-Host '  ติดตั้งกลับด้วย setup.bat จะได้งานเดิมกลับมาทั้งหมด'
     if ($reinstall.Count -gt 1) {
         Write-Host '  setup.bat ติดตั้งครั้งละหนึ่งคิว ถ้าจะให้ engine กลับมาครบทุกคิวให้รันทีละบรรทัด:'

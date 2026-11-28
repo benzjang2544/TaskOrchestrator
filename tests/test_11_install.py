@@ -65,6 +65,26 @@ class TestInstallStartup(DBTestCase):
         for bad in (("--web", "--trigger", "logon"), ("--web", "--user", "bob"), ()):
             self.assertEqual(self.cli("install-startup", *bad, check=False).returncode, 2, bad)
 
+    def test_screen_script(self):
+        s = orch.build_screen_startup_script("ui", "D\\rpa")
+        for must in ("'Orch Screen (ui)'", "New-ScheduledTaskTrigger -AtLogOn -User $user", "$user = 'D\\rpa'",
+                     "-LogonType Interactive", "-ExecutionTimeLimit ([TimeSpan]::Zero)", "-MultipleInstances IgnoreNew",
+                     "-RepetitionInterval (New-TimeSpan -Minutes 5)", "screen --queue ui"):
+            self.assertIn(must, s)
+        self.assertNotIn("SYSTEM", s)  # session 0 has no desktop
+        self.assertIn("$env:USERNAME", orch.build_screen_startup_script("ui"))  # default: whoever runs it
+
+    def test_screen_cli(self):
+        out = self.cli("install-startup", "--screen", "--queue", "ui").stdout
+        self.assertIn("screen --queue ui", out)
+        self.assertIn("ffmpeg", out)
+        self.assertIn("-TaskName 'Orch Screen (ui)'", out)
+        self.assertEqual(self.cli("install-startup", "--screen", "--trigger", "logon").returncode, 0)
+        for bad in (("--screen", "--trigger", "boot"), ("--screen", "--web")):
+            r = self.cli("install-startup", *bad, check=False)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertNotIn("Register-ScheduledTask", r.stdout)
+
     def test_quotes_escaped(self):
         self.assertIn("'Orch Engine (it''s)'", orch.build_startup_script("it's", "boot"))
 
@@ -111,9 +131,10 @@ class TestInstallStartup(DBTestCase):
 
 
 # orch.py verbs each installer script must keep calling (catches a rename in orch.py)
-SETUP_SCRIPTS = {"setup.ps1": ("'init'", "'install-startup'", "'stop-engine'", "'--apply'", "'--web'"),
+SETUP_SCRIPTS = {"setup.ps1": ("'init'", "'install-startup'", "'stop-engine'", "'--apply'", "'--web'", "'--screen'",
+                               "\"Orch Screen ($Queue)\""),
                  "uninstall.ps1": ("stop-engine", "Unregister-ScheduledTask", "orch_gui", "Start-Transcript",
-                                   "'Orch Web'")}
+                                   "'Orch Web'", "'Orch Screen (*)'")}
 
 
 def _is_admin() -> bool:

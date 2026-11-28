@@ -107,6 +107,8 @@ class TestScreenHelper(DBTestCase):
         self.assertIn("ORCH_FFMPEG", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
         self.assertEqual(orch.screen_helper_states(self.con), [])
+        with open(os.path.join(self.tmp, "logs", "screen-ui.log"), encoding="utf-8") as f:  # pythonw has no console
+            self.assertIn("not started: ORCH_FFMPEG", f.read())
 
     @unittest.skipUnless(WIN, "Windows only")
     def test_helper_runs_heartbeats_and_stops(self):

@@ -138,7 +138,8 @@ POST ต้องมี header `X-Orch-Request: 1` (หน้าเว็บข�
 · **B2 เขียนแล้ว 2026-11-28** test ทั้งชุดผ่าน (196 test, skip 1) ด้วย ffmpeg ปลอม ยังไม่ได้ลองกับ ffmpeg จริง (ทำใน B5)
 · **B3 เขียนแล้ว 2026-11-28** test ทั้งชุดผ่าน (204 test, skip 1) และ `ORCH_STRESS=1` ผ่าน ด้วย ffmpeg ปลอม ยังไม่ได้ลองกับ ffmpeg จริง (ทำใน B5)
 · **B4 แบ่งเป็น 2 ส่วน:** B4a (endpoint ในเว็บ + UI) เขียนแล้ว 2026-11-28 test ทั้งชุดผ่าน (212 test, skip 1) และลองหน้าเว็บในเบราว์เซอร์จริง (Playwright, จอกว้าง 390 px) ด้วย JWT ทดสอบแล้ว
-  ส่วน B4b (`install-startup --screen`, `setup.ps1 -Screen`, `uninstall.ps1`, README/MANUAL) ยังไม่ได้ทำ
+  ส่วน B4b (`install-startup --screen`, `setup.ps1 -Screen`, `uninstall.ps1`, README/MANUAL §9.4) เขียนแล้ว 2026-11-28 test ทั้งชุดผ่าน
+  (214 test, skip 1) และ `ORCH_STRESS=1` ผ่าน แต่ยังไม่ได้รัน `setup.bat -Screen` จริง เพราะต้องใช้สิทธิ์ admin และจะลงทะเบียน task บนเครื่อง (ทำใน B5)
 
 ### 9.1 ผลสำรวจโค้ดที่เกี่ยวกับ 2B
 
@@ -248,6 +249,9 @@ CREATE TABLE IF NOT EXISTS screen_helper (
 - `setup.ps1 -Screen` เรียก verb นี้เท่านั้น ส่วน `uninstall.ps1` ลบ task `Orch Screen (*)` ของโฟลเดอร์นี้ด้วย
 - `videos/` และ `screen/` อยู่ข้าง DB จึงได้สิทธิ์โฟลเดอร์ที่ `setup.ps1` จำกัดไว้แล้ว ผู้ใช้ logon ต้องเขียนได้ (มีสิทธิ์นี้อยู่แล้วตั้งแต่ commit `39805ab`)
 - `tools/backup_db.py` ไม่ backup วิดีโอ (ตั้งใจ: เป็นข้อมูลชั่วคราวที่อาจมีข้อมูลลูกค้า)
+- สิ่งที่กำหนดเพิ่มตอนเขียน B4b (2026-11-28): `-Screen` ใช้ได้กับ `-Trigger logon` เท่านั้น, ไม่พบ ffmpeg แค่เตือน (PATH ของ user ของ robot อาจต่างจาก admin),
+  การอัปเดตหยุด task ของ helper ตรง ๆ (ไม่มี graceful stop ผ่าน DB แต่ ffmpeg ตายตามและไฟล์ที่ค้างถูกตัดสินโดย helper ตัวถัดไป),
+  และ helper เขียน log ก่อนตรวจ ffmpeg / session 0 เพื่อให้เห็นสาเหตุที่ไม่เริ่มใน `logs/screen-<queue>.log`
 
 ### 9.8 ความปลอดภัยและข้อมูลส่วนบุคคล
 

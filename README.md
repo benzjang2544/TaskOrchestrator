@@ -195,6 +195,9 @@ python orch.py install-startup --queue ui --trigger logon --apply
 - สิทธิ์: `orch.py web-user operator EMAIL` สั่งรันและยกเลิกได้ คนอื่นที่ผ่าน Access เป็น viewer และสั่งรันได้เฉพาะ Job ที่เปิด `--remote-run`
 - ทุกคำสั่งจากเว็บบันทึกไว้ ดูด้วย `orch.py web-user audit`
 - ปิดหน้าเว็บ: `Disable-ScheduledTask 'Orch Web'; Stop-ScheduledTask 'Orch Web'` engine และงานไม่ได้รับผลกระทบ
+- วิดีโอของงานที่ล้มเหลวและหน้าจอสดของคิว `ui` (Phase 2B ยังไม่ได้ลองกับ ffmpeg จริง): ติดตั้ง ffmpeg เอง (`winget install Gyan.FFmpeg`)
+  แล้ว `setup-ui.bat -Screen` ซึ่งลงทะเบียน task `Orch Screen (ui)` ดูได้เฉพาะ operator บนหน้าเว็บ วิดีโอเก็บ 7 วัน (`ORCH_VIDEO_DAYS`)
+  ปิดด้วย `Disable-ScheduledTask 'Orch Screen (ui)'; Stop-ScheduledTask 'Orch Screen (ui)'` รายละเอียดอยู่ใน `docs/MANUAL.md` §9.4
 - ดูแลระบบหลังติดตั้ง (เจ้าของ, ตรวจสุขภาพ, backup, ปัญหาที่พบบ่อย, rollback): `docs/runbook.md` · ผลตรวจความปลอดภัย: `docs/security-check.md`
 - **แจ้งปัญหา:** ติดต่อเจ้าของระบบตามที่กรอกไว้ใน `docs/runbook.md` §1 ส่วน bug ของโค้ดแจ้งที่ GitHub Issues ของ repo นี้
 

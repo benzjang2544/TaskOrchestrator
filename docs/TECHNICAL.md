@@ -464,6 +464,10 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
   และถ้ามีตัวที่สองหลุดมาได้ engine lock ก็จะทำให้มันออกด้วย exit code 3
 - `boot`: `-AtStartup` + principal `SYSTEM` (ServiceAccount, Highest) หรือ `--user` ซึ่งจะถามรหัสผ่านด้วย `Get-Credential` ตอนรัน
 - `logon`: `-AtLogOn -User <user>` + principal แบบ Interactive
+- `--screen` (2B, `build_screen_startup_script(queue, user)`): task `Orch Screen (<queue>)` รัน `orch.py --db <DB> screen --queue <Q>`
+  เป็น task แบบ `logon` เสมอ (ใช้ `--trigger boot` ไม่ได้ เพราะ session 0 ไม่มีหน้าจอ) ใช้ settings และ trigger ที่ทำซ้ำทุก 5 นาทีชุดเดียวกับ engine
+  แถว `screen_helper` ทำหน้าที่เหมือน engine lock ถ้ามีตัวที่สองเริ่มขึ้นมา จะออกด้วย exit code 3 และใช้ `--web` พร้อมกับ `--screen` ไม่ได้
+  helper เขียน log ก่อนตรวจ session 0 / ffmpeg / `ORCH_VIDEO_DAYS` เพราะ pythonw ไม่มี console ถ้าไม่เริ่มจะเห็นเหตุผลใน `logs/screen-<queue>.log` เท่านั้น
 - ชื่อ task คือ `Orch Engine (<queue>)` ถ้าไม่ใส่ `--apply` จะแค่พิมพ์สคริปต์ออกมา ถ้าใส่จะเขียนเป็นไฟล์ `.ps1` ชั่วคราว รันด้วย
   `powershell -ExecutionPolicy Bypass -File` แล้วลบไฟล์ทิ้ง
 
@@ -514,10 +518,20 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
   `http://127.0.0.1:<port>/api/state` ตอบ **401** (โหมด access ปฏิเสธ request ที่ไม่มี token แปลว่าทำงานและตรวจการล็อกอินอยู่)
   ถ้าได้ 200 จะเตือน เพราะแปลว่าไม่ได้ตรวจการล็อกอิน การอัปเดตที่ไม่ใส่ `-Web` ใช้ port จาก argument ของ task เดิม
 
-ทุกขั้นถูกบันทึกด้วย `Start-Transcript` ลง `<dir>\logs\setup-<เวลา>.log` ส่วน output ของโปรแกรมภายนอกส่งผ่าน pipeline เพื่อให้ถูกบันทึกด้วย
-ถ้าล้มระหว่างอัปเดต จะ enable และ start task เดิมกลับให้ (ทั้ง engine และ `Orch Web`)
+**ตัวจับภาพ (`-Screen`, 2B)**
+- ใช้ได้กับ `-Trigger logon` เท่านั้น (ไม่อย่างนั้นจะหยุดก่อนแก้อะไร) และตรวจ ffmpeg จาก `ORCH_FFMPEG` ระดับเครื่องหรือ PATH ของ admin
+  ถ้าไม่พบจะ**เตือนเท่านั้น** เพราะ helper รันในนาม user ของ engine ซึ่ง PATH อาจต่างจาก admin
+- ถ้ามี task `Orch Screen (<queue>)` อยู่แล้ว (จะใส่ `-Screen` หรือไม่ก็ตาม) จะ `Disable` + `Stop` ก่อนคัดลอกไฟล์ แล้วเปิดกลับหลังติดตั้ง
+  helper ไม่มีขั้นหยุดแบบ graceful ผ่าน DB การหยุด task จึงฆ่า ffmpeg ด้วย (Job Object แบบ kill-on-close) และ helper ตัวถัดไปจะตัดสินไฟล์ที่ค้าง
+- `-Screen` เรียก `install-startup --screen --queue <Queue> --user <user ของ engine> --apply` แล้ว `Start-ScheduledTask`
+  และรอไม่เกิน 15 วินาทีจน `screen_helper_states()` บอกว่า running ถ้าไม่ทำงานจะเตือนให้ดู `logs\screen-<queue>.log`
+- `robocopy` ยกเว้น `videos` และ `screen` ด้วย และ helper ใช้ ACL ของโฟลเดอร์ติดตั้งที่ให้ user ของ engine แบบ logon เขียนได้อยู่แล้ว
 
-`uninstall.ps1` จัดการเฉพาะ task (`Orch Engine (*)` และ `Orch Web`) และ shortcut ที่อ้างถึงโฟลเดอร์ของตัวเองเท่านั้น จึงไม่กระทบ Orch ที่ติดตั้งไว้ที่อื่น
+ทุกขั้นถูกบันทึกด้วย `Start-Transcript` ลง `<dir>\logs\setup-<เวลา>.log` ส่วน output ของโปรแกรมภายนอกส่งผ่าน pipeline เพื่อให้ถูกบันทึกด้วย
+ถ้าล้มระหว่างอัปเดต จะ enable และ start task เดิมกลับให้ (engine, `Orch Web` และ `Orch Screen (<queue>)`)
+
+`uninstall.ps1` จัดการเฉพาะ task (`Orch Screen (*)`, `Orch Engine (*)` และ `Orch Web`) และ shortcut ที่อ้างถึงโฟลเดอร์ของตัวเองเท่านั้น จึงไม่กระทบ Orch ที่ติดตั้งไว้ที่อื่น
+ถ้าคิวไหนมีตัวจับภาพ คำสั่งติดตั้งกลับที่แนะนำจะมี `-Screen` ต่อท้าย ส่วนโฟลเดอร์ `videos` จะไม่ถูกลบ
 มันจะหยุด engine แบบปลอดภัย, ลบ task, ไอคอน (ทุกชื่อที่เปิด `orch_gui.py` ของโฟลเดอร์นั้น) และ PATH ของโฟลเดอร์นั้น
 แต่ไม่ลบโฟลเดอร์และ `orch.db` โดยบันทึก log ไว้ที่ `<dir>\logs\uninstall-<เวลา>.log`
 (ไม่เอาโฟลเดอร์ Python ออกจาก PATH เพราะโปรแกรมอื่นอาจใช้)
@@ -587,6 +601,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `test_15_web` | Phase 2 S2: เว็บโหมด `local` ผ่าน HTTP จริง (port สุ่ม): หน้าเว็บ + security header, `/api/state` ไม่ส่ง params, log + ขีดจำกัด 500 บรรทัด, input ผิดได้ 400/404, ทุก POST ได้ 403 โดยไม่มีอะไรเปลี่ยน, `orch.py web` ไม่ยอมเริ่มถ้าไม่ได้ตั้งค่า |
 | `test_16_web_auth` | Phase 2 S3: ตรวจ JWT ด้วย RSA key ทดสอบ (สร้างใน test): ไม่มี token / ลายเซ็นปลอม / แก้ payload / alg อื่น / aud, iss ผิด / หมดอายุ / ไม่มี email ต้องได้ 401, cache และการดึง key ใหม่, header อีเมลอย่างเดียวไม่ผ่าน, viewer สั่งไม่ได้ (403 + audit), operator สั่งรันและยกเลิกได้, CSRF |
 | `test_17_screen` | Phase 2B B1: migrate v3 → v4, หา ffmpeg (`ORCH_FFMPEG` / PATH), ปฏิเสธ session 0, helper หนึ่งตัวต่อคิว (ยึดแถวที่ stale หรือ pid ตายแล้ว), CLI `screen` exit 2 / 3, heartbeat และหยุดด้วย CTRL_BREAK, `WinJob(kill_on_close=True)` ฆ่าลูกเมื่อเจ้าของตาย ส่วนค่าเริ่มต้นไม่ฆ่า · B2 (ใช้ ffmpeg ปลอม: สคริปต์ Python ที่เปิดผ่าน `.bat` บันทึก pid/argv และจบเมื่อได้ `q`): run ที่ Failed/Dead มีไฟล์และ log `screen recording kept`, Succeeded/Cancelled/กลับเป็น Pending ไม่มีไฟล์, ffmpeg ถูกหยุดด้วย `q`, helper ที่ถูก kill ทำให้ ffmpeg ตายตาม และ helper ตัวถัดไปตัดสินไฟล์ที่ค้าง, helper ที่เริ่มใหม่อัดส่วนที่ 2, ดิสก์เต็มได้ WARN ครั้งเดียว, ffmpeg ที่จบเองไม่ถูกเปิดซ้ำ, ลบไฟล์ตามอายุและของ run ที่ถูก prune, engine จริง: run ที่ Dead มีวิดีโอ ส่วน run ที่ Succeeded ไม่มี · B3: `screen_watch` ต่ออายุ 30 วินาที และมี audit `screen` หนึ่งแถวต่อการดูหนึ่งรอบ, viewer ถูกปฏิเสธและมี audit `denied`, คิวที่ไม่มี helper ไม่ถูกเขียน, ภาพสดเปิดเฉพาะตอนที่มีคนดูและมีงานรัน, ปิดทันทีเมื่องานจบ และปิดภายในประมาณ 2 วินาทีหลัง `watch_until` หมด (ภาพถูกลบ), ภาพที่ค้างถูกลบ, ffmpeg ที่จบเองรอก่อนเปิดใหม่, helper จริงเปิดภาพสดและหยุด ffmpeg พร้อมลบภาพตอนหยุด |
+| `test_11_install` (เพิ่มใน B4b) | สคริปต์ของ `--screen` (logon, ไม่มี SYSTEM, `screen --queue`), CLI `--screen` ปฏิเสธ `--trigger boot` และ `--web`, `setup.ps1` / `uninstall.ps1` ยังเรียก `--screen` / `Orch Screen` และยังเป็น UTF-8 BOM + CRLF ที่ parse ผ่าน |
 | `test_18_web_screen` | Phase 2B B4: ผ่าน HTTP จริง (โหมด access ใช้ JWT ทดสอบ และโหมด `--no-auth`): ภาพสดตอบ 204 พร้อม `no-job`/`waiting`/`no-helper` หรือ 200 `image/jpeg` เมื่อภาพสด, ภาพเก่ากว่า 10 วินาทีได้ 204, audit `screen` หนึ่งแถว, viewer / ไม่มี header / ไม่ล็อกอิน / คิวที่ไม่มี / `--no-auth` ถูกปฏิเสธโดยไม่เปิดการจับภาพ, วิดีโอทั้งไฟล์ (200) และ Range หลายแบบ (206 ตรงช่วง), 416, หลายช่วงได้ทั้งไฟล์, audit `video` หนึ่งแถวต่อไฟล์, viewer 403 + `denied`, ไม่มีไฟล์ / `.rec.mp4` ได้ 404, `/api/state` ของ viewer ไม่มี `screen`/`videos`, CSP มี `img-src 'self' blob:` |
 
 ## 18. ส่วนที่เพิ่มหรือตีความจาก SPEC
