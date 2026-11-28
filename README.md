@@ -225,6 +225,7 @@ set ORCH_STRESS=1 && python -m unittest discover -s tests -p "test_12_stress.py"
 test ของ engine เปิด `orch.py engine` เป็น subprocess จริง ใช้เวลาทั้งชุดประมาณ 1 นาที test ของ GUI จะถูกข้ามเมื่อไม่มีหน้าจอ
 stress test (SPEC §11) เปิด engine 3 คิวพร้อมกัน มีตัวอ่านแบบ GUI ทุก 0.2 วินาที และสั่ง CLI เขียนซ้ำ ๆ แล้วตรวจว่าไม่มี `database is locked`,
 ไม่มีงานในคิวเดียวกันรันซ้อนกัน และ output ไม่หาย (ตั้ง `ORCH_STRESS_SECONDS` เพื่อเปลี่ยนระยะเวลาได้)
+นอกจากนี้ยังมีหน้าเว็บ และคิว `ui` ที่มีตัวจับภาพ (ใช้ ffmpeg ปลอม) ทำงานพร้อมกัน จึงรันได้บน Windows เท่านั้น
 
 **ใช้งานบน Windows เท่านั้น:** Orch ใช้งานจริงและทดสอบบน Windows 10/11 เท่านั้น จึงไม่ทดสอบบน Linux (ผู้ใช้ตัดสินใจ 2026-10-26) โค้ดฝั่ง POSIX (`killpg`, `start_new_session`, SIGTERM) ยังมีอยู่แต่ไม่เคยรันจริง
 
@@ -283,6 +284,24 @@ stress test (SPEC §11) เปิด engine 3 คิวพร้อมกัน 
       — ผ่านเฉพาะงาน RPA (UiPath) 5 งานบนเครื่องทดสอบ ยังไม่มีงาน SQL/HTTP จริง
 - [x] **ยกเลิก**: `Unregister-ScheduledTask` แล้ว engine ไม่เปิดเองอีกหลังรีสตาร์ท
       — ผ่าน 2026-10-26 เครื่องพัฒนา
+
+### Phase 2B: วิดีโอและหน้าจอสด (B5 ใช้ ffmpeg จริง)
+
+ทำบนเครื่องที่ไม่มี Comodo โดยล็อกอินเป็น user ของ robot ซึ่งติดตั้ง ffmpeg แล้ว (`winget install Gyan.FFmpeg`) และตั้งหน้าเว็บตาม MANUAL §9.3 ไว้แล้ว
+
+- [ ] **ติดตั้ง**: `setup-ui.bat -Screen` ต้องจบด้วย `ตัวจับภาพ : ทำงานอยู่` และ `logs\screen-ui.log` มี `screen helper for queue 'ui' started`
+- [ ] **ไม่มี ffmpeg**: ตั้ง `ORCH_FFMPEG` ไปที่ไฟล์ที่ไม่มีอยู่ แล้ว `Start-ScheduledTask 'Orch Screen (ui)'` ต้องเห็น `not started: ORCH_FFMPEG ...` ใน `logs\screen-ui.log`
+- [ ] **วิดีโอของงานที่ล้มเหลว**: งานคิว `ui` ที่จบด้วย exit code 1 (เช่น `python -c "import time,sys; time.sleep(20); sys.exit(1)"`) ต้องได้ไฟล์ `videos\run-<id>-1.mp4`
+      ที่เปิดด้วย Windows Media Player ได้ และเห็นหน้าจอตลอดช่วงที่งานรัน ส่วนงานที่สำเร็จต้องไม่มีไฟล์เหลือ
+- [ ] **ถูก kill กลางทาง**: ระหว่างงานยาวรันอยู่ `Stop-ScheduledTask 'Orch Screen (ui)'` ต้องไม่มี `ffmpeg.exe` ใน Task Manager ภายใน 5 วินาที
+      แล้ว `Start-ScheduledTask` อีกครั้ง เมื่องานจบเป็น Failed ต้องได้ทั้ง `run-<id>-1.mp4` (ไฟล์ที่ถูก kill ต้องยังเล่นได้) และ `run-<id>-2.mp4`
+- [ ] **ดูวิดีโอจากมือถือ**: เปิดหน้าเว็บผ่าน Tunnel ด้วยอีเมล operator แล้วกด **วิดีโอ 1** ต้องเล่นได้และเลื่อนไปช่วงกลางได้ทั้งบน iPhone (Safari) และ Android (Chrome)
+- [ ] **หน้าจอสดจากมือถือ**: ระหว่างงานคิว `ui` รันอยู่ กด **ดูหน้าจอสด** ต้องเห็นภาพที่เปลี่ยนทุก 2 วินาที และ `orch.py web-user audit` มีแถว `screen` หนึ่งแถว
+- [ ] **หยุดจับภาพเมื่อปิด**: ปิดภาพหรือปิดแท็บ แล้วภายใน 30 วินาทีต้องไม่มี `ffmpeg.exe` ตัวที่สองใน Task Manager และไฟล์ `screen\ui.jpg` ต้องหายไป
+- [ ] **viewer**: อีเมลที่ไม่ได้เป็น operator ต้องไม่เห็นส่วน "หน้าจอสด" และปุ่มวิดีโอ
+- [ ] **ภาพเต็มขนาดและ CPU**: ภาพสดและวิดีโอบนจอ RDP ที่ความกว้างเป็นเลขคี่ (เช่น 1365 px) ต้องไม่ error ใน `logs\ffmpeg-ui.log`
+      และ CPU ของ ffmpeg ที่ 5 fps ต้องไม่ทำให้ robot ช้าลงจนเห็นได้ (ถ้าช้า ให้ลด `VIDEO_FPS` เป็น 2)
+- [ ] **RDP ถูกย่อหรือตัด**: บันทึกว่าภาพที่ได้เป็นสีดำหรือไม่ (ข้อจำกัดที่รู้อยู่แล้ว ตาม MANUAL §9.4)
 
 ## สถานะ
 

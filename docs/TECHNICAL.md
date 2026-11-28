@@ -400,6 +400,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 - `claim_next` และ `scheduler_tick` ทำ pre-check แบบอ่านอย่างเดียวก่อน ตอนที่คิวว่างจึงไม่ขอ write lock
 - ผล stress test (`tests/test_12_stress.py`): engine 3 คิว + ตัวอ่านแบบ GUI ทุก 0.2 วินาที + CLI เขียนต่อเนื่อง 30 วินาที
   ไม่พบ `database is locked` ไม่มีงานในคิวเดียวกันรันซ้อนกัน และ output ไม่หาย
+  ตั้งแต่ 2B มีคิว `ui` ที่มี engine + screen helper (ffmpeg ปลอม) และ operator ที่ดูภาพสดผ่านเว็บด้วย ผ่าน 3 รอบติดกัน (2026-11-28)
 
 ## 13. ความปลอดภัยและความลับ
 
@@ -595,7 +596,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `test_09_exec` | sql (sqlite) และ http (server ภายในเครื่อง) |
 | `test_10_gui` | ตาราง, refresh ในที่เดิม, ปุ่ม, dialog |
 | `test_11_install` | สคริปต์ install-startup, `--db`, ไฟล์ .bat, ภาษาไทยผ่าน cmd/PowerShell/Python, engine ผ่าน pythonw, setup/uninstall.ps1 (BOM, parse, ปฏิเสธเมื่อไม่ใช่ Administrator) |
-| `test_12_stress` | lock contention (เฉพาะเมื่อตั้ง `ORCH_STRESS=1`): engine 3 คิว + poller แบบ GUI + CLI + เว็บ (process `web --no-auth` ที่ถูก poll แบบแท็บเบราว์เซอร์ และ operator ที่สั่งรัน/ยกเลิกผ่านโหมด access ด้วย JWT ทดสอบ) ตรวจว่าคิวยัง serial, ไม่มี `database is locked`, จำนวนคำสั่งเว็บตรงกับ `web_audit` และ `web.log` ไม่มี 500 |
+| `test_12_stress` | lock contention (เฉพาะเมื่อตั้ง `ORCH_STRESS=1`): engine 3 คิว + poller แบบ GUI + CLI + เว็บ (process `web --no-auth` ที่ถูก poll แบบแท็บเบราว์เซอร์ และ operator ที่สั่งรัน/ยกเลิกผ่านโหมด access ด้วย JWT ทดสอบ) ตรวจว่าคิวยัง serial, ไม่มี `database is locked`, จำนวนคำสั่งเว็บตรงกับ `web_audit` และ `web.log` ไม่มี 500 · 2B: คิว `ui` มี engine + `orch.py screen` (ffmpeg ปลอมของ `test_17`) งานที่ล้มเหลวทุก 2 วินาทีและงานที่สำเร็จทุก 1 วินาที และ operator ขอภาพสดทุก 0.5 วินาที ตรวจว่าวิดีโอมีเฉพาะ run ที่ Dead (พร้อม log `kept`), ไม่มีไฟล์ `.rec` ค้าง, ภาพสดถูกลบ, ไม่มี ffmpeg ปลอมเหลือ และ `screen-ui.log` ไม่มี error ช่วงของ run ที่ใช้ตรวจ serial นับจากบรรทัด `run #N of` ถึง `finished:` (helper เขียน `screen recording kept` หลังงานจบ) และ test นี้รันบน Windows เท่านั้น |
 | `test_13_backup` | `tools/backup_db.py`: ไฟล์ที่ได้ครบ, หา DB จาก `ORCH_DB`, เก็บ N ไฟล์ล่าสุด |
 | `test_14_web_access` | Phase 2: migrate v2 → v3, `remote_run`, บทบาทเว็บ, กฎของ `web_enqueue`/`web_cancel` และ audit, CLI `web-user` |
 | `test_15_web` | Phase 2 S2: เว็บโหมด `local` ผ่าน HTTP จริง (port สุ่ม): หน้าเว็บ + security header, `/api/state` ไม่ส่ง params, log + ขีดจำกัด 500 บรรทัด, input ผิดได้ 400/404, ทุก POST ได้ 403 โดยไม่มีอะไรเปลี่ยน, `orch.py web` ไม่ยอมเริ่มถ้าไม่ได้ตั้งค่า |

@@ -37,8 +37,10 @@ Update them when behavior, flags or constants change.
 Tests are stdlib `unittest` (pytest is not installed). Each test gets its own temp dir + `ORCH_DB`;
 `ORCH_TEST_TMP` overrides the temp root.
 `tests/test_12_stress.py` (SPEC §11 SQLite contention: 3 engines + GUI-style poller + CLI writers + a `web --no-auth`
-process polled like a browser tab + an operator running/cancelling through the access mode with a test JWT) runs only
-with `ORCH_STRESS=1`; it checks queue seriality by ordering on `run_log` ids, because timestamps only have 1 s resolution.
+process polled like a browser tab + an operator running/cancelling and watching the live view through the access mode
+with a test JWT + queue `ui` with its own engine and `orch.py screen` using test_17's fake ffmpeg) runs only with
+`ORCH_STRESS=1` on Windows; it checks queue seriality by ordering on `run_log` ids, because timestamps only have 1 s
+resolution. A run's span is its "run #N of" line to its "finished:" line (the helper logs "screen recording kept" later).
 Engine tests (`test_08_*`) start `orch.py engine` as a real
 subprocess and stop it with CTRL_BREAK (Windows) / SIGTERM; the engine imports `socket`, so sandboxes that
 block Winsock make them fail.

@@ -140,6 +140,8 @@ POST ต้องมี header `X-Orch-Request: 1` (หน้าเว็บข�
 · **B4 แบ่งเป็น 2 ส่วน:** B4a (endpoint ในเว็บ + UI) เขียนแล้ว 2026-11-28 test ทั้งชุดผ่าน (212 test, skip 1) และลองหน้าเว็บในเบราว์เซอร์จริง (Playwright, จอกว้าง 390 px) ด้วย JWT ทดสอบแล้ว
   ส่วน B4b (`install-startup --screen`, `setup.ps1 -Screen`, `uninstall.ps1`, README/MANUAL §9.4) เขียนแล้ว 2026-11-28 test ทั้งชุดผ่าน
   (214 test, skip 1) และ `ORCH_STRESS=1` ผ่าน แต่ยังไม่ได้รัน `setup.bat -Screen` จริง เพราะต้องใช้สิทธิ์ admin และจะลงทะเบียน task บนเครื่อง (ทำใน B5)
+· **B5 ส่วนอัตโนมัติเสร็จ 2026-11-28:** `ORCH_STRESS=1` มีคิว `ui` + screen helper (ffmpeg ปลอม) + operator ที่ดูภาพสด ผ่าน 3 รอบติดกัน
+  ส่วนที่ยังเหลือคือ manual checklist ด้วย ffmpeg จริง (§9.10 แถว B5 และ §9.12) ซึ่งต้องใช้เครื่องที่ไม่มี Comodo, user ของ robot ที่ล็อกอินอยู่ และมือถือ
 
 ### 9.1 ผลสำรวจโค้ดที่เกี่ยวกับ 2B
 
