@@ -20,20 +20,26 @@ import threading
 import time
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import orch
 
 MAX_BODY = 4096
 MAX_LOG_LINES = 500
 RECENT_RUNS = 50
-# The page is served from this file only; 'self' blocks inline and third-party scripts alike.
+LIVE_FRESH_SEC = 10     # an older live image means the helper is not capturing: answer 204
+FILE_CHUNK = 64 * 1024
+# The page is served from this file only; 'self' blocks inline and third-party scripts alike. The live
+# view shows its image through a blob: URL. CORP keeps other sites from embedding the video or image.
 SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none';"
+                               " form-action 'none'",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
+    "Cross-Origin-Resource-Policy": "same-origin",
 }
+VIEW_ONLY = "permission denied: operator role required (this web runs with --no-auth: view only)"
 
 
 class HttpError(Exception):
@@ -205,7 +211,7 @@ def _job_info(job: dict) -> dict:
 
 def state(con, email: str, role: str, mode: str) -> dict:
     active = orch.list_runs(con, status="Running", limit=200) + orch.list_runs(con, status="Pending", limit=200)
-    return {
+    s = {
         "now": orch.now_str(),
         "mode": mode,
         "user": {"email": email, "role": role},
@@ -214,6 +220,38 @@ def state(con, email: str, role: str, mode: str) -> dict:
         "recent": orch.list_runs(con, limit=RECENT_RUNS),
         "jobs": [_job_info(j) for j in orch.list_jobs(con) if j["remote_run"]],
     }
+    if role == "operator":  # the screen may show customer data: viewers do not even learn what exists
+        s["screen"] = [{"queue": h["queue"], "helper_running": h["running"], "live": h["watching"]}
+                       for h in orch.screen_helper_states(con)]
+        kept = orch.kept_videos()
+        for r in s["active"] + s["recent"]:
+            r["videos"] = kept.get(r["id"], [])
+    return s
+
+
+def byte_range(header: str | None, size: int) -> tuple[int, int] | None:
+    """(first, last) byte of a single `bytes=` Range, None for the whole file (no header, or one we do not
+    parse such as several ranges, which RFC 9110 lets a server ignore). HttpError 416 if past the end."""
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", (header or "").strip())
+    if not m or not (m[1] or m[2]):
+        return None
+    if not m[1]:  # suffix: the last N bytes
+        if int(m[2]) == 0:
+            raise HttpError(416, "range not satisfiable")
+        return max(0, size - int(m[2])), size - 1
+    first = int(m[1])
+    if m[2] and int(m[2]) < first:
+        return None
+    if first >= size:
+        raise HttpError(416, "range not satisfiable")
+    return first, min(int(m[2]), size - 1) if m[2] else size - 1
+
+
+class FileBody:
+    """A response body streamed from a file: bytes `first`..`last` (inclusive)."""
+
+    def __init__(self, path: str, first: int, last: int):
+        self.path, self.first, self.last = path, first, last
 
 
 def run_logs(con, run_id: int, after: int) -> dict:
@@ -230,6 +268,13 @@ def run_logs(con, run_id: int, after: int) -> dict:
 LOGS_PATH = re.compile(r"/api/runs/(\d+)/logs")
 RUN_PATH = re.compile(r"/api/jobs/([^/]+)/run")
 CANCEL_PATH = re.compile(r"/api/runs/(\d+)/cancel")
+SCREEN_PATH = re.compile(r"/api/screen/([^/]+)")
+VIDEO_PATH = re.compile(r"/api/runs/(\d+)/video")
+
+
+def _http_error(e: orch.OrchError) -> HttpError:
+    msg = str(e)
+    return HttpError(403 if msg.startswith("permission denied") else 404 if "not found" in msg else 400, msg)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -241,28 +286,51 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _send(self, status: int, body: bytes, ctype: str) -> None:
+    def _send(self, status: int, body: bytes, ctype: str, headers: dict | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        for k, v in SECURITY_HEADERS.items():
+        for k, v in {**SECURITY_HEADERS, **(headers or {})}.items():
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _json(self, status: int, data) -> None:
-        self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+    def _send_file(self, status: int, body: FileBody, ctype: str, headers: dict) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(body.last - body.first + 1))
+        for k, v in {**SECURITY_HEADERS, **headers}.items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        left = body.last - body.first + 1
+        try:
+            with open(body.path, "rb") as f:
+                f.seek(body.first)
+                while left > 0 and (chunk := f.read(min(FILE_CHUNK, left))):
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except ConnectionError:
+            pass  # players drop connections when they seek or have buffered enough
+
+    def _json(self, status: int, data, headers: dict | None = None) -> None:
+        self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8",
+                   headers)
 
     def _handle(self, route) -> None:
         email, status = "-", 500
         try:
             email, role = self.auth.identify(self)
-            status, ctype, body = route(email, role)
-            if ctype is None:
-                self._json(status, body)
+            status, ctype, body, *extra = route(email, role)
+            headers = extra[0] if extra else {}
+            if isinstance(body, FileBody):
+                self._send_file(status, body, ctype, headers)
+            elif ctype is None:
+                self._json(status, body, headers)
             else:
-                self._send(status, body, ctype)
+                self._send(status, body, ctype, headers)
         except HttpError as e:
             status = e.status
             self._json(status, {"error": str(e)})
@@ -308,7 +376,64 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, None, run_logs(con, int(m.group(1)), int(after))
             finally:
                 con.close()
+        m = SCREEN_PATH.fullmatch(url.path)
+        if m:
+            return self._screen(unquote(m.group(1)), email)
+        m = VIDEO_PATH.fullmatch(url.path)
+        if m:
+            n = parse_qs(url.query).get("n", ["1"])[0]
+            if not n.isdigit():
+                raise HttpError(400, "n must be a video part number")
+            return self._video(int(m.group(1)), int(n), email)
         raise HttpError(404, "not found")
+
+    def _screen(self, queue: str, email: str):
+        """Live image of a queue. The request itself turns capture on, so it needs our header like a POST."""
+        if self.headers.get("X-Orch-Request") != "1":
+            raise HttpError(403, "cross-site request refused")
+        if self.auth.mode == "local":
+            raise HttpError(403, VIEW_ONLY)
+        con = orch.connect()
+        try:
+            known = {j["queue"] for j in orch.list_jobs(con)} | {h["queue"] for h in orch.screen_helper_states(con)}
+            if queue not in known:
+                raise HttpError(404, f"queue {queue!r} not found")
+            try:
+                st = orch.screen_watch(con, queue, email)
+            except orch.OrchError as e:
+                raise _http_error(e) from None
+        finally:
+            con.close()
+        path = orch.live_image_path(queue)
+        try:
+            if time.time() - os.path.getmtime(path) <= LIVE_FRESH_SEC:
+                with open(path, "rb") as f:
+                    return 200, "image/jpeg", f.read()
+        except OSError:
+            pass  # no image yet, or replaced between the two calls
+        why = "no-helper" if not st["helper_running"] else "no-job" if not st["job_running"] else "waiting"
+        return 204, "text/plain", b"", {"X-Orch-Screen": why}
+
+    def _video(self, run_id: int, n: int, email: str):
+        if self.auth.mode == "local":
+            raise HttpError(403, VIEW_ONLY)
+        con = orch.connect()
+        try:
+            path = orch.web_video(con, run_id, n, email)
+        except orch.OrchError as e:
+            raise _http_error(e) from None
+        finally:
+            con.close()
+        size = os.path.getsize(path)
+        headers = {"Accept-Ranges": "bytes"}
+        try:
+            rng = byte_range(self.headers.get("Range"), size)
+        except HttpError:
+            return 416, None, {"error": "range not satisfiable"}, {**headers, "Content-Range": f"bytes */{size}"}
+        if rng is None:
+            return 200, "video/mp4", FileBody(path, 0, size - 1), headers
+        headers["Content-Range"] = f"bytes {rng[0]}-{rng[1]}/{size}"
+        return 206, "video/mp4", FileBody(path, *rng), headers
 
     def _route_post(self, email, role):
         path = urlsplit(self.path).path
@@ -325,7 +450,7 @@ class Handler(BaseHTTPRequestHandler):
                 origin and urlsplit(origin).netloc != self.headers.get("Host")):
             raise HttpError(403, "cross-site request refused")
         if self.auth.mode == "local":
-            raise HttpError(403, "permission denied: operator role required (this web runs with --no-auth: view only)")
+            raise HttpError(403, VIEW_ONLY)
         # Signed-in users go through orch.py, which checks the role itself and audits refusals too.
         con = orch.connect()
         try:
@@ -334,9 +459,7 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, None, {"run_id": rid, "status": st}
             return 200, None, {"result": orch.web_cancel(con, int(cancel_m.group(1)), email)}
         except orch.OrchError as e:
-            msg = str(e)
-            raise HttpError(403 if msg.startswith("permission denied") else 404 if "not found" in msg else 400,
-                            msg) from None
+            raise _http_error(e) from None
         finally:
             con.close()
 
@@ -407,10 +530,21 @@ INDEX_HTML = """<!doctype html>
   <table><thead><tr><th>Job</th><th>คิว</th><th></th><th></th></tr></thead>
   <tbody id="jobs"></tbody></table>
 </section>
+<section id="screenbox" hidden>
+  <h2>หน้าจอสด</h2>
+  <p class="note">ดูอย่างเดียว ภาพอัปเดตทุก 2 วินาทีขณะคิวมีงานรัน และหยุดจับภาพเองเมื่อปิดหรือซ่อนหน้านี้ ทุกการดูมีบันทึก</p>
+  <table><thead><tr><th>คิว</th><th>ตัวจับภาพ</th><th></th></tr></thead>
+  <tbody id="screens"></tbody></table>
+  <div id="liveview" hidden><p id="livestatus" class="note"></p><img id="live" alt="หน้าจอสด" hidden></div>
+</section>
 <section>
   <h2>ล่าสุด</h2>
-  <table><thead><tr><th>#</th><th>Job</th><th>คิว</th><th>สถานะ</th><th>เริ่ม (เวลาเครื่อง)</th><th>จบ (เวลาเครื่อง)</th><th>error</th></tr></thead>
+  <table><thead><tr><th>#</th><th>Job</th><th>คิว</th><th>สถานะ</th><th></th><th>เริ่ม (เวลาเครื่อง)</th><th>จบ (เวลาเครื่อง)</th><th>error</th></tr></thead>
   <tbody id="recent"></tbody></table>
+</section>
+<section id="videobox" hidden>
+  <h2 id="videotitle"></h2>
+  <video id="video" controls playsinline preload="metadata"></video>
 </section>
 <section id="logbox" hidden>
   <h2 id="logtitle"></h2>
@@ -445,6 +579,8 @@ button { font: inherit; padding: 2px 10px; }
 .error { color: var(--bad); }
 pre { background: color-mix(in srgb, var(--fg) 6%, transparent); padding: 8px; max-height: 60vh; overflow: auto;
       white-space: pre-wrap; word-break: break-word; }
+#live, video { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); }
+td button + button { margin-left: 4px; }
 """
 
 # Every value from the server is shown with textContent, never innerHTML, so a log line that
@@ -516,10 +652,74 @@ function render(s) {
   }, "ไม่มี Job ที่เปิด Remote run");
   fill("recent", s.recent, (row, r) => {
     cell(row, r.id); cell(row, r.job_name); cell(row, r.queue); cell(row, r.status, r.status);
+    const vc = row.insertCell();  // before the times so a phone shows it without scrolling sideways
+    for (const n of r.videos || []) {
+      const b = document.createElement("button");
+      b.textContent = "วิดีโอ " + n;
+      b.addEventListener("click", (ev) => { ev.stopPropagation(); openVideo(r, n); });
+      vc.appendChild(b);
+    }
     cell(row, r.started_at); cell(row, r.finished_at); cell(row, r.error, "err");
     row.style.cursor = "pointer";
     row.addEventListener("click", () => openLog(r.id));
   }, "ยังไม่มี run");
+  const screens = s.screen || [];
+  $("screenbox").hidden = !screens.length;
+  if (liveQueue != null && !screens.some((h) => h.queue === liveQueue)) toggleLive(liveQueue);
+  fill("screens", screens, (row, h) => {
+    cell(row, h.queue);
+    cell(row, h.helper_running ? "ทำงาน" : "ไม่ทำงาน", h.helper_running ? "on" : "off");
+    button(row, liveQueue === h.queue ? "ปิดภาพ" : "ดูหน้าจอสด", true, "", () => toggleLive(h.queue));
+  }, "");
+}
+
+function openVideo(r, n) {
+  $("videotitle").textContent = "วิดีโอ run #" + r.id + " " + r.job_name + " ส่วนที่ " + n + " (" + r.status + ")";
+  $("video").src = "/api/runs/" + r.id + "/video?n=" + n;
+  $("videobox").hidden = false;
+  $("videobox").scrollIntoView({ behavior: "smooth" });
+}
+
+// Live view: each image request keeps capture on for 30 s, so stopping the requests (closing the view,
+// hiding or closing the tab) is what turns capture off on the machine.
+let liveQueue = null, liveTimer = null, liveUrl = null;
+const LIVE_STATUS = { "no-helper": "ตัวจับภาพของคิวนี้ไม่ทำงาน", "no-job": "ไม่มีงานรันอยู่ในคิวนี้",
+                      "waiting": "รอภาพ..." };
+function toggleLive(q) {
+  liveQueue = liveQueue === q ? null : q;
+  $("liveview").hidden = liveQueue == null;
+  $("livestatus").textContent = liveQueue == null ? "" : "คิว " + liveQueue + ": กำลังขอภาพ...";
+  startLive();
+  if (state) render(state);
+}
+function startLive() {
+  clearInterval(liveTimer); liveTimer = null;
+  if (liveQueue != null && document.visibilityState === "visible") {
+    pollLive(); liveTimer = setInterval(pollLive, 2000);
+  } else if (liveQueue == null && liveUrl) {
+    URL.revokeObjectURL(liveUrl); liveUrl = null; $("live").removeAttribute("src"); $("live").hidden = true;
+  }
+}
+async function pollLive() {
+  const q = liveQueue;
+  if (q == null) return;
+  try {
+    const r = await fetch("/api/screen/" + encodeURIComponent(q),
+                          { cache: "no-store", credentials: "same-origin", headers: { "X-Orch-Request": "1" } });
+    if (q !== liveQueue) return;
+    if (r.status === 200) {
+      const url = URL.createObjectURL(await r.blob());
+      if (liveUrl) URL.revokeObjectURL(liveUrl);
+      liveUrl = url; $("live").src = url; $("live").hidden = false;
+      $("livestatus").textContent = "คิว " + q + " · ภาพเมื่อ " + new Date().toLocaleTimeString();
+    } else if (r.status === 204) {
+      $("live").hidden = true;
+      $("livestatus").textContent = "คิว " + q + ": " + (LIVE_STATUS[r.headers.get("X-Orch-Screen")] || "ยังไม่มีภาพ");
+    } else {
+      const d = await r.json().catch(() => ({}));
+      $("livestatus").textContent = "คิว " + q + ": " + (d.error || (r.status + " " + r.statusText));
+    }
+  } catch (e) { $("livestatus").textContent = "ดึงภาพไม่ได้: " + e.message; }
 }
 
 async function openLog(id) {
@@ -546,6 +746,7 @@ function schedule() {
   if (document.visibilityState === "visible") { refresh(); timer = setInterval(refresh, 3000); }
 }
 document.addEventListener("visibilitychange", schedule);
+document.addEventListener("visibilitychange", startLive);
 document.addEventListener("DOMContentLoaded", schedule);
 """
 

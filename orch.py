@@ -1926,6 +1926,37 @@ def screen_watch(con, queue: str, email: str) -> dict:
             "job_running": _running_run(con, queue) is not None}
 
 
+def kept_videos() -> dict[int, list[int]]:
+    """{run_id: [part numbers]} of the kept (decided) videos."""
+    kept: dict[int, list[int]] = {}
+    for run_id, n, recording, _path in video_files():
+        if not recording:
+            kept.setdefault(run_id, []).append(n)
+    return kept
+
+
+def web_video(con, run_id: int, n: int, email: str) -> str:
+    """Path of kept video part `n` of a run for an operator. The first request of each file by each
+    operator is audited (a player sends many Range requests per viewing); a viewer is denied and audited."""
+    name = f"run-{run_id}-{n}.mp4"
+    path = os.path.join(videos_dir(), name)
+    with tx(con):
+        if web_role(con, email) != "operator":
+            reason = "permission denied: operator role required"
+        elif not os.path.isfile(path):
+            reason = f"video {name} not found"
+        else:
+            reason = None
+            if con.execute("SELECT 1 FROM web_audit WHERE action='video' AND email=? AND target=?",
+                           (email, name)).fetchone() is None:
+                _web_audit(con, email, "video", name, "viewed")
+        if reason:
+            _web_audit(con, email, "denied", name, f"video: {reason}")
+    if reason:
+        raise OrchError(reason)
+    return path
+
+
 class LiveView:
     """Runs ffmpeg writing screen/<queue>.jpg while someone watches (watch_until in the future) and the
     queue has a Running run; otherwise stops it and deletes the image."""

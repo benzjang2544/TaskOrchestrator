@@ -137,6 +137,8 @@ POST ต้องมี header `X-Orch-Request: 1` (หน้าเว็บข�
 · test ของ 2A ผ่าน 2026-11-28 · **B1 เขียนแล้ว 2026-11-28** test ผ่านบนเครื่องที่ไม่มี Comodo (185 test, skip 1)
 · **B2 เขียนแล้ว 2026-11-28** test ทั้งชุดผ่าน (196 test, skip 1) ด้วย ffmpeg ปลอม ยังไม่ได้ลองกับ ffmpeg จริง (ทำใน B5)
 · **B3 เขียนแล้ว 2026-11-28** test ทั้งชุดผ่าน (204 test, skip 1) และ `ORCH_STRESS=1` ผ่าน ด้วย ffmpeg ปลอม ยังไม่ได้ลองกับ ffmpeg จริง (ทำใน B5)
+· **B4 แบ่งเป็น 2 ส่วน:** B4a (endpoint ในเว็บ + UI) เขียนแล้ว 2026-11-28 test ทั้งชุดผ่าน (212 test, skip 1) และลองหน้าเว็บในเบราว์เซอร์จริง (Playwright, จอกว้าง 390 px) ด้วย JWT ทดสอบแล้ว
+  ส่วน B4b (`install-startup --screen`, `setup.ps1 -Screen`, `uninstall.ps1`, README/MANUAL) ยังไม่ได้ทำ
 
 ### 9.1 ผลสำรวจโค้ดที่เกี่ยวกับ 2B
 
@@ -232,6 +234,13 @@ CREATE TABLE IF NOT EXISTS screen_helper (
 
 - `<queue>` ต้องเป็นชื่อคิวที่มีอยู่จริง ส่วน `<id>` และ `<n>` ต้องเป็นตัวเลข เว็บสร้าง path ไฟล์เอง ไม่ใช้ชื่อไฟล์ที่ผู้ใช้ส่งมา จึงไม่มีช่องให้ path traversal
 - CSP เดิม `default-src 'self'` ครอบคลุม `img`/`media` อยู่แล้ว (blob URL ต้องเพิ่ม `img-src 'self' blob:`)
+
+สิ่งที่กำหนดเพิ่มตอนเขียน B4a (2026-11-28 รายละเอียดอยู่ใน TECHNICAL §14):
+- `/api/state` ของ operator ส่ง `videos: [<n>...]` ของแต่ละ run แทน `has_video` เพราะ run หนึ่งมีวิดีโอได้หลายส่วน (helper เริ่มใหม่ระหว่างงาน)
+- เพิ่ม header `Cross-Origin-Resource-Policy: same-origin` ทุก response เพราะ `<video>` ส่ง header เองไม่ได้ endpoint วิดีโอจึงไม่ได้บังคับ `X-Orch-Request` ส่วน CORP กันเว็บอื่นฝังวิดีโอ
+- audit `video` บันทึกครั้งแรกที่**แต่ละอีเมล**ขอแต่ละไฟล์ เพื่อให้รู้ครบว่าใครดูไฟล์ไหนบ้าง
+- `orch.py` เพิ่ม `kept_videos` และ `web_video` (ตรวจสิทธิ์ + audit) เว็บจึงไม่มี logic ของตัวเองตามกติกาเดิม
+- ข้อที่ต้องยืนยันกับ ffmpeg จริง (§9.12): ขณะที่เว็บกำลังอ่าน `screen/<queue>.jpg` บน Windows การ rename ทับของ ffmpeg อาจล้มเหลว เว็บจึงเปิดไฟล์อ่านแล้วปิดทันที
 
 ### 9.7 การติดตั้ง
 

@@ -77,7 +77,7 @@ Orch เป็นตัวตั้งเวลารันงานแทน Wi
 | `orch_gui.py` | GUI (tkinter) เรียกฟังก์ชันใน `orch.py` เท่านั้น ไม่มี business logic ของตัวเอง |
 | `orch_web.py` | เว็บ (`http.server`, Phase 2) เรียกฟังก์ชันใน `orch.py` เท่านั้น `orch.py web` import แบบ lazy |
 | `tools/backup_db.py` | สคริปต์ backup `orch.db` (ใช้เป็นงานชนิด `python` ใน Orch ไม่ได้ import `orch.py`) |
-| `tests/` | ชุดทดสอบ `unittest` (`helpers.py` + `test_01` ถึง `test_17`) |
+| `tests/` | ชุดทดสอบ `unittest` (`helpers.py` + `test_01` ถึง `test_18`) |
 | `*.bat` | ตัวเปิดโปรแกรมสำหรับผู้ใช้ (ASCII + CRLF) |
 | `setup.ps1` / `uninstall.ps1` | ตัวติดตั้งและตัวถอนการติดตั้ง (UTF-8 **with BOM** + CRLF เพราะ PowerShell 5.1 อ่านไฟล์ที่ไม่มี BOM เป็น ANSI ทำให้ข้อความภาษาไทยเพี้ยน) |
 | `logs/engine-<queue>.log` | log ของ engine (สร้างข้างไฟล์ DB) |
@@ -99,7 +99,7 @@ Orch เป็นตัวตั้งเวลารันงานแทน Wi
 | Lifecycle | `run_job`, `finalize`, `requeue`, `process_one` |
 | Scheduler | `scheduler_tick`, `_fire_schedule`, `fire_startup`, `prune`, `SchedulerThread` |
 | Engine | `acquire_lock`, `heartbeat_lock`, `release_lock`, `request_engine_stop`, `engine_stop_requested`, `engine_states`, `recover`, `setup_engine_logging`, `run_engine` |
-| Screen helper (Phase 2B) | `find_ffmpeg`, `session_id`, `check_screen_session`, `acquire_screen_helper`, `heartbeat_screen_helper`, `release_screen_helper`, `screen_helper_states`, `videos_dir`, `video_days`, `video_files`, `video_command`, `video_seconds`, `settle_videos`, `expire_videos`, `_Ffmpeg`, `ScreenRecorder`, `screen_dir`, `live_image_path`, `live_command`, `screen_watch`, `LiveView`, `run_screen_helper` |
+| Screen helper (Phase 2B) | `find_ffmpeg`, `session_id`, `check_screen_session`, `acquire_screen_helper`, `heartbeat_screen_helper`, `release_screen_helper`, `screen_helper_states`, `videos_dir`, `video_days`, `video_files`, `video_command`, `video_seconds`, `settle_videos`, `expire_videos`, `_Ffmpeg`, `ScreenRecorder`, `screen_dir`, `live_image_path`, `live_command`, `screen_watch`, `kept_videos`, `web_video`, `LiveView`, `run_screen_helper` |
 | `_exec` | `exec_main`, `exec_sql`, `exec_http`, `resolve_secret`, `split_sqlite_statements`, `redact_url` |
 | install-startup | `build_startup_script`, `engine_executable`, `startup_task_name`, `cmd_install_startup` |
 | CLI | `build_parser`, `cmd_*`, `main` |
@@ -435,7 +435,19 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 - GET `/`, `/app.js`, `/app.css`, `/api/state`, `/api/runs/<id>/logs?after=<log_id>` (สูงสุด `MAX_LOG_LINES` = 500 บรรทัด, `more` บอกว่ายังมีต่อ)
 - POST `/api/jobs/<name>/run`, `/api/runs/<id>/cancel`: body ไม่เกิน `MAX_BODY` = 4 KB, ต้องมี `X-Orch-Request: 1` และ `Origin` (ถ้ามี) ต้องตรงกับ `Host` แล้วจึงตรวจ role
 - `/api/state` ส่งเฉพาะชื่อ คิว enabled และคำอธิบายของ Job ที่เปิด `remote_run` **ไม่ส่ง params** เพราะอาจมี connection string
-- ทุก response มี `Content-Security-Policy: default-src 'self'` (JS/CSS แยกเป็นไฟล์เพราะ inline ถูกบล็อก), `nosniff`, `no-store` และหน้าเว็บแสดงข้อมูลด้วย `textContent` เท่านั้น
+- ทุก response มี `Content-Security-Policy: default-src 'self'; img-src 'self' blob:` (JS/CSS แยกเป็นไฟล์เพราะ inline ถูกบล็อก ส่วน `blob:` ใช้กับภาพสด), `nosniff`, `no-store`,
+  `Cross-Origin-Resource-Policy: same-origin` (เว็บอื่นฝังวิดีโอหรือภาพไม่ได้) และหน้าเว็บแสดงข้อมูลด้วย `textContent` เท่านั้น
+- **หน้าจอและวิดีโอ (2B, B4):** ใช้ได้เฉพาะ operator ในโหมด `access` ส่วนโหมด `local` ตอบ 403 ก่อนถึง `orch.py`
+  - `/api/state` ของ operator มี `screen: [{queue, helper_running, live}]` และ `videos: [<n>...]` ในแต่ละ run (จาก `kept_videos()`) ส่วน viewer จะไม่มีสองค่านี้เลย
+  - GET `/api/screen/<queue>`: ต้องมี `X-Orch-Request: 1` เพราะ request นี้เปิดการจับภาพ (`<img>` จากเว็บอื่นส่ง header นี้ไม่ได้) และคิวต้องมี Job หรือ helper อยู่ (ไม่อย่างนั้น 404)
+    จากนั้นเรียก `screen_watch` (viewer → 403 + `denied`) ถ้า `screen/<queue>.jpg` อายุไม่เกิน `LIVE_FRESH_SEC` = 10 วินาที ส่งเป็น `image/jpeg`
+    ถ้าไม่มี ตอบ 204 พร้อม header `X-Orch-Screen` = `no-helper` / `no-job` / `waiting`
+  - GET `/api/runs/<id>/video?n=<n>`: `web_video` ตรวจ operator (viewer → 403 + `denied`) และสร้าง path `videos/run-<id>-<n>.mp4` เอง (`<id>`/`<n>` ต้องเป็นตัวเลข จึงไม่มี path traversal)
+    ไฟล์ `.rec.mp4` ที่ยังไม่ได้ตัดสินจะไม่ถูกส่ง (404) audit `video` บันทึกครั้งแรกที่แต่ละอีเมลขอแต่ละไฟล์ (เครื่องเล่นส่ง Range หลายครั้งต่อการดูหนึ่งครั้ง)
+  - Range: `byte_range` รับ `bytes=a-b`, `bytes=a-`, `bytes=-n` แบบช่วงเดียว ตอบ 206 + `Content-Range` ถ้าเริ่มเลยท้ายไฟล์ตอบ 416 + `Content-Range: bytes */<size>`
+    ส่วน Range ที่อ่านไม่ออกหรือมีหลายช่วงจะถูกมองข้าม และส่งทั้งไฟล์ (200) ตามที่ RFC 9110 อนุญาต ไฟล์ถูกส่งเป็นก้อนละ `FILE_CHUNK` = 64 KB ไม่โหลดทั้งไฟล์เข้าหน่วยความจำ
+  - หน้าเว็บ: ส่วน "หน้าจอสด" ขอภาพทุก 2 วินาทีด้วย `fetch` แล้วแสดงผ่าน blob URL และหยุดขอเมื่อกดปิดหรือแท็บถูกซ่อน เครื่องจึงหยุดจับภาพภายใน 30 วินาที
+    ปุ่ม "วิดีโอ <n>" ในตาราง "ล่าสุด" เปิด `<video>` ที่ชี้ไปที่ endpoint ข้างบน
 - log: `logs/web.log` ข้าง DB บรรทัดละ IP, method, path (ไม่มี query string), status, อีเมล ไม่บันทึก header หรือ cookie
 
 ## 15. การลงทะเบียนกับ Task Scheduler
@@ -575,6 +587,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `test_15_web` | Phase 2 S2: เว็บโหมด `local` ผ่าน HTTP จริง (port สุ่ม): หน้าเว็บ + security header, `/api/state` ไม่ส่ง params, log + ขีดจำกัด 500 บรรทัด, input ผิดได้ 400/404, ทุก POST ได้ 403 โดยไม่มีอะไรเปลี่ยน, `orch.py web` ไม่ยอมเริ่มถ้าไม่ได้ตั้งค่า |
 | `test_16_web_auth` | Phase 2 S3: ตรวจ JWT ด้วย RSA key ทดสอบ (สร้างใน test): ไม่มี token / ลายเซ็นปลอม / แก้ payload / alg อื่น / aud, iss ผิด / หมดอายุ / ไม่มี email ต้องได้ 401, cache และการดึง key ใหม่, header อีเมลอย่างเดียวไม่ผ่าน, viewer สั่งไม่ได้ (403 + audit), operator สั่งรันและยกเลิกได้, CSRF |
 | `test_17_screen` | Phase 2B B1: migrate v3 → v4, หา ffmpeg (`ORCH_FFMPEG` / PATH), ปฏิเสธ session 0, helper หนึ่งตัวต่อคิว (ยึดแถวที่ stale หรือ pid ตายแล้ว), CLI `screen` exit 2 / 3, heartbeat และหยุดด้วย CTRL_BREAK, `WinJob(kill_on_close=True)` ฆ่าลูกเมื่อเจ้าของตาย ส่วนค่าเริ่มต้นไม่ฆ่า · B2 (ใช้ ffmpeg ปลอม: สคริปต์ Python ที่เปิดผ่าน `.bat` บันทึก pid/argv และจบเมื่อได้ `q`): run ที่ Failed/Dead มีไฟล์และ log `screen recording kept`, Succeeded/Cancelled/กลับเป็น Pending ไม่มีไฟล์, ffmpeg ถูกหยุดด้วย `q`, helper ที่ถูก kill ทำให้ ffmpeg ตายตาม และ helper ตัวถัดไปตัดสินไฟล์ที่ค้าง, helper ที่เริ่มใหม่อัดส่วนที่ 2, ดิสก์เต็มได้ WARN ครั้งเดียว, ffmpeg ที่จบเองไม่ถูกเปิดซ้ำ, ลบไฟล์ตามอายุและของ run ที่ถูก prune, engine จริง: run ที่ Dead มีวิดีโอ ส่วน run ที่ Succeeded ไม่มี · B3: `screen_watch` ต่ออายุ 30 วินาที และมี audit `screen` หนึ่งแถวต่อการดูหนึ่งรอบ, viewer ถูกปฏิเสธและมี audit `denied`, คิวที่ไม่มี helper ไม่ถูกเขียน, ภาพสดเปิดเฉพาะตอนที่มีคนดูและมีงานรัน, ปิดทันทีเมื่องานจบ และปิดภายในประมาณ 2 วินาทีหลัง `watch_until` หมด (ภาพถูกลบ), ภาพที่ค้างถูกลบ, ffmpeg ที่จบเองรอก่อนเปิดใหม่, helper จริงเปิดภาพสดและหยุด ffmpeg พร้อมลบภาพตอนหยุด |
+| `test_18_web_screen` | Phase 2B B4: ผ่าน HTTP จริง (โหมด access ใช้ JWT ทดสอบ และโหมด `--no-auth`): ภาพสดตอบ 204 พร้อม `no-job`/`waiting`/`no-helper` หรือ 200 `image/jpeg` เมื่อภาพสด, ภาพเก่ากว่า 10 วินาทีได้ 204, audit `screen` หนึ่งแถว, viewer / ไม่มี header / ไม่ล็อกอิน / คิวที่ไม่มี / `--no-auth` ถูกปฏิเสธโดยไม่เปิดการจับภาพ, วิดีโอทั้งไฟล์ (200) และ Range หลายแบบ (206 ตรงช่วง), 416, หลายช่วงได้ทั้งไฟล์, audit `video` หนึ่งแถวต่อไฟล์, viewer 403 + `denied`, ไม่มีไฟล์ / `.rec.mp4` ได้ 404, `/api/state` ของ viewer ไม่มี `screen`/`videos`, CSP มี `img-src 'self' blob:` |
 
 ## 18. ส่วนที่เพิ่มหรือตีความจาก SPEC
 
