@@ -1777,6 +1777,62 @@ def expire_videos(con, days: int, now: float | None = None) -> int:
     return removed
 
 
+def _queue_file_stem(queue: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", queue)
+
+
+class _Ffmpeg:
+    """One ffmpeg process of the helper: stderr to logs/ffmpeg-<queue>.log, in a kill-on-close Job Object
+    so it dies with the helper, stopped with 'q' (ffmpeg's own key, which finishes the output file)."""
+
+    def __init__(self, cmd: list[str], queue: str):
+        log_dir = os.path.join(os.path.dirname(db_path()), "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        self.log_name = f"ffmpeg-{_queue_file_stem(queue)}.log"
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW if IS_WIN else 0
+        with open(os.path.join(log_dir, self.log_name), "ab") as err:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err,
+                                         creationflags=flags)
+        self.job = None
+        if IS_WIN:
+            try:
+                self.job = WinJob(self.proc, kill_on_close=True)
+            except OSError:
+                log.exception("ffmpeg pid %d is not in a kill-on-close job", self.proc.pid)
+
+    @property
+    def pid(self) -> int:
+        return self.proc.pid
+
+    def exited(self) -> int | None:
+        """Exit code if ffmpeg has ended by itself, else None."""
+        return self.proc.poll()
+
+    def stop(self) -> None:
+        """'q', then kill after VIDEO_STOP_GRACE seconds."""
+        try:
+            self.proc.stdin.write(b"q")
+            self.proc.stdin.flush()
+        except OSError:
+            pass  # already exited
+        try:
+            self.proc.wait(VIDEO_STOP_GRACE)
+        except subprocess.TimeoutExpired:
+            log.warning("ffmpeg (pid %d) did not stop within %.0f s: killing it", self.proc.pid, VIDEO_STOP_GRACE)
+            kill_tree(self.proc.pid, self.proc, self.job)
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        if self.job is not None:
+            self.job.close()
+
+
+def _running_run(con, queue: str):
+    return con.execute("SELECT r.id, j.timeout_sec FROM job_run r LEFT JOIN job_def j ON j.id=r.job_id"
+                       " WHERE r.queue=? AND r.status='Running' ORDER BY r.id LIMIT 1", (queue,)).fetchone()
+
+
 class ScreenRecorder:
     """Records the queue's Running run with ffmpeg (one at a time, the queue is serial). When that run
     is no longer Running, ffmpeg is stopped and `settle_videos` keeps or deletes the file. A run is
@@ -1785,27 +1841,22 @@ class ScreenRecorder:
     def __init__(self, con, queue: str, ffmpeg: str):
         self.con, self.queue, self.ffmpeg = con, queue, ffmpeg
         self.run_id: int | None = None  # run being (or already) recorded by this helper
-        self.proc: subprocess.Popen | None = None
-        self.job: WinJob | None = None
+        self.ff: _Ffmpeg | None = None
 
     def tick(self) -> None:
-        run = self.con.execute(
-            "SELECT r.id, j.timeout_sec FROM job_run r LEFT JOIN job_def j ON j.id=r.job_id"
-            " WHERE r.queue=? AND r.status='Running' ORDER BY r.id LIMIT 1", (self.queue,)).fetchone()
+        run = _running_run(self.con, self.queue)
         if self.run_id is not None and (run is None or run["id"] != self.run_id):
             self.stop()
             self.run_id = None
             settle_videos(self.con, self.queue)
-        if self.proc is not None and self.proc.poll() is not None:
+        if self.ff is not None and (code := self.ff.exited()) is not None:
             log.warning("ffmpeg recording run #%d exited by itself (code %s), see logs/%s",
-                        self.run_id, self.proc.returncode, self._ffmpeg_log_name())
-            self._release()
+                        self.run_id, code, self.ff.log_name)
+            self.ff.stop()
+            self.ff = None
         if run is not None and self.run_id is None:
             self.run_id = run["id"]
             self._start(run["id"], run["timeout_sec"])
-
-    def _ffmpeg_log_name(self) -> str:
-        return f"ffmpeg-{re.sub(r'[^A-Za-z0-9_.-]', '_', self.queue)}.log"
 
     def _start(self, run_id: int, timeout_sec: int | None) -> None:
         folder = videos_dir()
@@ -1818,48 +1869,101 @@ class ScreenRecorder:
             return
         n = 1 + max((part for r, part, _rec, _p in video_files() if r == run_id), default=0)
         path = os.path.join(folder, f"run-{run_id}-{n}.rec.mp4")
-        log_dir = os.path.join(os.path.dirname(db_path()), "logs")
-        os.makedirs(log_dir, exist_ok=True)
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW if IS_WIN else 0
-        with open(os.path.join(log_dir, self._ffmpeg_log_name()), "ab") as err:
-            try:
-                self.proc = subprocess.Popen(video_command(self.ffmpeg, path, video_seconds(timeout_sec)),
-                                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err,
-                                             creationflags=flags)
-            except OSError as e:
-                log.error("cannot start ffmpeg for run #%d: %s", run_id, e)
-                return
-        if IS_WIN:
-            try:  # if the helper dies, ffmpeg dies with it instead of recording until the disk is full
-                self.job = WinJob(self.proc, kill_on_close=True)
-            except OSError:
-                log.exception("ffmpeg of run #%d is not in a kill-on-close job", run_id)
-        log.info("recording run #%d to %s (ffmpeg pid %d)", run_id, os.path.basename(path), self.proc.pid)
+        try:
+            self.ff = _Ffmpeg(video_command(self.ffmpeg, path, video_seconds(timeout_sec)), self.queue)
+        except OSError as e:
+            log.error("cannot start ffmpeg for run #%d: %s", run_id, e)
+            return
+        log.info("recording run #%d to %s (ffmpeg pid %d)", run_id, os.path.basename(path), self.ff.pid)
 
     def stop(self) -> None:
-        """Stop ffmpeg gracefully ('q' finishes the file), killing it after VIDEO_STOP_GRACE seconds."""
-        if self.proc is None:
-            return
-        try:
-            self.proc.stdin.write(b"q")
-            self.proc.stdin.flush()
-        except OSError:
-            pass  # already exited
-        try:
-            self.proc.wait(VIDEO_STOP_GRACE)
-        except subprocess.TimeoutExpired:
-            log.warning("ffmpeg (pid %d) did not stop within %.0f s: killing it", self.proc.pid, VIDEO_STOP_GRACE)
-            kill_tree(self.proc.pid, self.proc, self.job)
-        self._release()
+        if self.ff is not None:
+            self.ff.stop()
+            self.ff = None
 
-    def _release(self) -> None:
-        try:
-            self.proc.stdin.close()
-        except OSError:
-            pass
-        if self.job is not None:
-            self.job.close()
-        self.proc = self.job = None
+
+# F5: a still image of the desktop, refreshed while an operator watches and the queue has a Running run.
+LIVE_WATCH_SEC = 30       # each request of the live view keeps it on this long
+LIVE_RETRY_SEC = 30       # wait before restarting an ffmpeg that ended by itself while watched
+LIVE_FPS = "0.5"
+LIVE_WIDTH = 1280
+
+
+def screen_dir() -> str:
+    return os.path.join(os.path.dirname(db_path()), "screen")
+
+
+def live_image_path(queue: str) -> str:
+    return os.path.join(screen_dir(), f"{_queue_file_stem(queue)}.jpg")
+
+
+def live_command(ffmpeg: str, path: str) -> list[str]:
+    return [ffmpeg, "-hide_banner", "-nostats", "-loglevel", "error", "-y",
+            "-f", "gdigrab", "-framerate", LIVE_FPS, "-i", "desktop", "-vf", f"scale={LIVE_WIDTH}:-2",
+            "-q:v", "8", "-update", "1", "-atomic_writing", "1", path]  # write a new file, then rename over
+
+
+def screen_watch(con, queue: str, email: str) -> dict:
+    """An operator looks at the live view of `queue`: keep it on for LIVE_WATCH_SEC more. Audited once per
+    viewing (when the previous watch had expired), not per frame; a viewer's request is denied and audited."""
+    with tx(con):
+        if web_role(con, email) != "operator":
+            _web_audit(con, email, "denied", queue, "screen: permission denied: operator role required")
+            reason = "permission denied: operator role required"
+        else:
+            reason = None
+            now = now_str()
+            row = con.execute("SELECT watch_until FROM screen_helper WHERE queue=?", (queue,)).fetchone()
+            if row is not None:
+                if not row["watch_until"] or row["watch_until"] <= now:
+                    _web_audit(con, email, "screen", queue, "live view started")
+                con.execute("UPDATE screen_helper SET watch_until=? WHERE queue=?",
+                            (add_seconds(now, LIVE_WATCH_SEC), queue))
+    if reason:
+        raise OrchError(reason)
+    state = next((s for s in screen_helper_states(con) if s["queue"] == queue), None)
+    return {"helper_running": bool(state and state["running"]),
+            "job_running": _running_run(con, queue) is not None}
+
+
+class LiveView:
+    """Runs ffmpeg writing screen/<queue>.jpg while someone watches (watch_until in the future) and the
+    queue has a Running run; otherwise stops it and deletes the image."""
+
+    def __init__(self, con, queue: str, ffmpeg: str):
+        self.con, self.queue, self.ffmpeg = con, queue, ffmpeg
+        self.ff: _Ffmpeg | None = None
+        self.retry_at = 0.0
+
+    def tick(self) -> None:
+        row = self.con.execute("SELECT watch_until FROM screen_helper WHERE queue=?", (self.queue,)).fetchone()
+        watched = bool(row and row["watch_until"] and row["watch_until"] > now_str())
+        wanted = watched and _running_run(self.con, self.queue) is not None
+        if self.ff is not None and (code := self.ff.exited()) is not None:
+            log.warning("ffmpeg of the live view exited by itself (code %s), see logs/%s: retry in %d s",
+                        code, self.ff.log_name, LIVE_RETRY_SEC)
+            self.stop()
+            self.retry_at = time.monotonic() + LIVE_RETRY_SEC
+        if wanted and self.ff is None and time.monotonic() >= self.retry_at:
+            os.makedirs(screen_dir(), exist_ok=True)
+            try:
+                self.ff = _Ffmpeg(live_command(self.ffmpeg, live_image_path(self.queue)), self.queue)
+            except OSError as e:
+                log.error("cannot start ffmpeg for the live view: %s", e)
+                self.retry_at = time.monotonic() + LIVE_RETRY_SEC
+                return
+            log.info("live view of queue %r on (ffmpeg pid %d)", self.queue, self.ff.pid)
+        elif not wanted and self.ff is not None:
+            self.stop()
+            log.info("live view of queue %r off (%s)", self.queue, "job ended" if watched else "nobody watching")
+        elif not wanted:
+            _remove_file(live_image_path(self.queue))  # a leftover of a helper that died
+
+    def stop(self) -> None:
+        if self.ff is not None:
+            self.ff.stop()
+            self.ff = None
+        _remove_file(live_image_path(self.queue))
 
 
 def run_screen_helper(queue: str, poll: float = 1.0) -> int:
@@ -1879,6 +1983,7 @@ def run_screen_helper(queue: str, poll: float = 1.0) -> int:
     log.info("screen helper for queue %r started (pid %d, ffmpeg %s, db %s, log %s, videos kept %d days)",
              queue, pid, ffmpeg, db_path(), log_path, days)
     recorder = ScreenRecorder(con, queue, ffmpeg)
+    live = LiveView(con, queue, ffmpeg)
     stop = threading.Event()
 
     def on_signal(signum, _frame):
@@ -1901,6 +2006,7 @@ def run_screen_helper(queue: str, poll: float = 1.0) -> int:
                     if expired := expire_videos(con, days):
                         log.info("deleted %d video(s) older than %d days or of pruned runs", expired, days)
                 recorder.tick()
+                live.tick()
             except (sqlite3.Error, OSError):
                 log.exception("recording failed (retried next tick)")
             if time.monotonic() - last_beat >= SCREEN_HEARTBEAT_EVERY:
@@ -1915,6 +2021,7 @@ def run_screen_helper(queue: str, poll: float = 1.0) -> int:
             stop.wait(poll)
     finally:
         recorder.stop()  # the file stays .rec.mp4: the next helper decides it once the run has finished
+        live.stop()
         if not lost:
             release_screen_helper(con, queue, host, pid)
         con.close()

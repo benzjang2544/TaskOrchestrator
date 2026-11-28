@@ -84,6 +84,7 @@ Orch เป็นตัวตั้งเวลารันงานแทน Wi
 | `logs/screen-<queue>.log` | log ของ screen helper (Phase 2B) |
 | `logs/ffmpeg-<queue>.log` | stderr ของ ffmpeg ที่ helper เปิด (`-loglevel error` จึงมีเฉพาะ error) |
 | `videos/run-<id>-<n>.mp4` | วิดีโอของ run ที่จบเป็น Failed/Dead (สร้างข้างไฟล์ DB) ส่วน `run-<id>-<n>.rec.mp4` คือไฟล์ที่กำลังอัดหรือยังไม่ได้ตัดสิน |
+| `screen/<queue>.jpg` | ภาพสดของคิว (F5) มีเฉพาะตอนที่มีคนดูและคิวมีงานรัน และถูกเขียนทับทุกเฟรม |
 
 `orch.py` เรียงเป็นส่วน ๆ ตามลำดับนี้
 
@@ -98,7 +99,7 @@ Orch เป็นตัวตั้งเวลารันงานแทน Wi
 | Lifecycle | `run_job`, `finalize`, `requeue`, `process_one` |
 | Scheduler | `scheduler_tick`, `_fire_schedule`, `fire_startup`, `prune`, `SchedulerThread` |
 | Engine | `acquire_lock`, `heartbeat_lock`, `release_lock`, `request_engine_stop`, `engine_stop_requested`, `engine_states`, `recover`, `setup_engine_logging`, `run_engine` |
-| Screen helper (Phase 2B) | `find_ffmpeg`, `session_id`, `check_screen_session`, `acquire_screen_helper`, `heartbeat_screen_helper`, `release_screen_helper`, `screen_helper_states`, `videos_dir`, `video_days`, `video_files`, `video_command`, `video_seconds`, `settle_videos`, `expire_videos`, `ScreenRecorder`, `run_screen_helper` |
+| Screen helper (Phase 2B) | `find_ffmpeg`, `session_id`, `check_screen_session`, `acquire_screen_helper`, `heartbeat_screen_helper`, `release_screen_helper`, `screen_helper_states`, `videos_dir`, `video_days`, `video_files`, `video_command`, `video_seconds`, `settle_videos`, `expire_videos`, `_Ffmpeg`, `ScreenRecorder`, `screen_dir`, `live_image_path`, `live_command`, `screen_watch`, `LiveView`, `run_screen_helper` |
 | `_exec` | `exec_main`, `exec_sql`, `exec_http`, `resolve_secret`, `split_sqlite_statements`, `redact_url` |
 | install-startup | `build_startup_script`, `engine_executable`, `startup_task_name`, `cmd_install_startup` |
 | CLI | `build_parser`, `cmd_*`, `main` |
@@ -281,7 +282,17 @@ helper เป็นโปรเซสแยกที่รันใน session �
   (ไม่อย่างนั้นจะเปิด ffmpeg ซ้ำทุกวินาที) ไฟล์ที่ได้ยังถูกตัดสินตามสถานะของ run ตามปกติ
 - **ลบตามอายุ (`expire_videos`):** ตอนเริ่มและทุก `VIDEO_EXPIRE_EVERY` ลบไฟล์ `.mp4` ที่ไม่ได้แก้ไขนานกว่า `ORCH_VIDEO_DAYS` (ค่าเริ่มต้น 7 วัน)
   หรือไฟล์ของ run ที่ถูก prune แล้ว
-- **หยุด helper แบบ graceful** (CTRL_BREAK): หยุด ffmpeg ด้วย `q` แต่ไม่ตัดสินไฟล์ เพราะ run อาจยังรันอยู่ helper ตัวถัดไปจะตัดสินให้
+- **ภาพสด (F5):** เว็บ (B4) เรียก `screen_watch(con, queue, email)` ทุกครั้งที่หน้าเว็บขอภาพ ฟังก์ชันนี้รับเฉพาะ operator
+  (viewer ได้ `OrchError` และมีแถว `denied` ใน `web_audit`) และตั้ง `screen_helper.watch_until = now + LIVE_WATCH_SEC`
+  แถว `web_audit` action `screen` จะถูกบันทึกเฉพาะตอนเริ่มดูรอบใหม่ (`watch_until` เดิมว่างหรือหมดอายุแล้ว) ไม่ใช่ทุกเฟรม
+  ถ้าคิวไม่มีแถว helper จะไม่เขียนอะไรเลย และคืนค่า `{helper_running, job_running}` ให้เว็บใช้บอกสถานะ
+- `LiveView.tick()` เปิด ffmpeg (`live_command`: gdigrab 0.5 fps, ย่อเป็นกว้าง 1280 px, `-update 1 -atomic_writing 1`) เขียนไปที่ `screen/<queue>.jpg`
+  เฉพาะตอนที่ `watch_until > now` **และ**คิวมี run ที่ `Running` อยู่ ถ้าเงื่อนไขข้อใดข้อหนึ่งไม่เป็นจริงแล้ว จะหยุด ffmpeg ด้วย `q` และลบภาพ
+  ถ้าไม่มีคนดู ภาพจะหยุดภายใน `LIVE_WATCH_SEC` + 1 tick หลังคำขอสุดท้าย ส่วนงานที่จบก่อนจะหยุดทันที
+  ภาพที่ค้างจาก helper ที่ตายไปจะถูกลบใน tick ถัดไป ถ้า ffmpeg ของภาพสดจบเอง จะเปิดใหม่หลัง `LIVE_RETRY_SEC` (ไม่เปิดซ้ำทุกวินาที)
+- ทั้งวิดีโอและภาพสดใช้ `_Ffmpeg` ตัวเดียวกัน: stderr ไปที่ `logs/ffmpeg-<queue>.log`, อยู่ใน `WinJob(kill_on_close=True)` และหยุดด้วย `q` แล้วรอ `VIDEO_STOP_GRACE`
+  ถ้ายังไม่จบจะ kill ระหว่างที่ทั้งสองอย่างทำงานพร้อมกัน จะมี ffmpeg รันอยู่ 2 ตัว
+- **หยุด helper แบบ graceful** (CTRL_BREAK): หยุด ffmpeg ทั้งสองตัวด้วย `q` และลบภาพสด แต่ไม่ตัดสินไฟล์วิดีโอ เพราะ run อาจยังรันอยู่ helper ตัวถัดไปจะตัดสินให้
 - error ของ SQLite หรือไฟล์ระหว่าง tick จะถูก log และลองใหม่ใน tick ถัดไป helper จึงไม่หยุดเพราะ error ชั่วคราว
 
 ## 8. Executor: การรันโปรเซสลูก
@@ -522,6 +533,9 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `VIDEO_EXTRA_SEC` / `VIDEO_NO_TIMEOUT_SEC` | 60 s / 4 ชั่วโมง | ความยาวสูงสุด = timeout ของ Job + 60 วินาที และใช้ 4 ชั่วโมงแทน timeout ของ Job ที่ไม่จำกัดเวลา (0) |
 | `VIDEO_STOP_GRACE` | 5 s | เวลารอ ffmpeg ปิดไฟล์หลังส่ง `q` ก่อนจะ kill |
 | `VIDEO_EXPIRE_EVERY` | 3600 s | ความถี่ของการลบวิดีโอตามอายุ |
+| `LIVE_WATCH_SEC` | 30 s | คำขอภาพสดแต่ละครั้งเปิดภาพสดไว้นานเท่านี้ |
+| `LIVE_RETRY_SEC` | 30 s | เวลารอก่อนเปิด ffmpeg ของภาพสดใหม่ หลังจากมันจบเอง |
+| `LIVE_FPS` / `LIVE_WIDTH` | 0.5 / 1280 px | ภาพสดอัปเดตทุก 2 วินาที / ความกว้างของภาพ |
 | `ENGINE_RELAUNCH_MIN` | 5 นาที | ช่วงของ trigger ที่ทำซ้ำใน install-startup |
 | `REFRESH_MS` / `RUNS_LIMIT` (GUI) | 2000 / 200 | ความถี่ refresh / จำนวน run ที่แสดง |
 
@@ -560,7 +574,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `test_14_web_access` | Phase 2: migrate v2 → v3, `remote_run`, บทบาทเว็บ, กฎของ `web_enqueue`/`web_cancel` และ audit, CLI `web-user` |
 | `test_15_web` | Phase 2 S2: เว็บโหมด `local` ผ่าน HTTP จริง (port สุ่ม): หน้าเว็บ + security header, `/api/state` ไม่ส่ง params, log + ขีดจำกัด 500 บรรทัด, input ผิดได้ 400/404, ทุก POST ได้ 403 โดยไม่มีอะไรเปลี่ยน, `orch.py web` ไม่ยอมเริ่มถ้าไม่ได้ตั้งค่า |
 | `test_16_web_auth` | Phase 2 S3: ตรวจ JWT ด้วย RSA key ทดสอบ (สร้างใน test): ไม่มี token / ลายเซ็นปลอม / แก้ payload / alg อื่น / aud, iss ผิด / หมดอายุ / ไม่มี email ต้องได้ 401, cache และการดึง key ใหม่, header อีเมลอย่างเดียวไม่ผ่าน, viewer สั่งไม่ได้ (403 + audit), operator สั่งรันและยกเลิกได้, CSRF |
-| `test_17_screen` | Phase 2B B1: migrate v3 → v4, หา ffmpeg (`ORCH_FFMPEG` / PATH), ปฏิเสธ session 0, helper หนึ่งตัวต่อคิว (ยึดแถวที่ stale หรือ pid ตายแล้ว), CLI `screen` exit 2 / 3, heartbeat และหยุดด้วย CTRL_BREAK, `WinJob(kill_on_close=True)` ฆ่าลูกเมื่อเจ้าของตาย ส่วนค่าเริ่มต้นไม่ฆ่า · B2 (ใช้ ffmpeg ปลอม: สคริปต์ Python ที่เปิดผ่าน `.bat` บันทึก pid/argv และจบเมื่อได้ `q`): run ที่ Failed/Dead มีไฟล์และ log `screen recording kept`, Succeeded/Cancelled/กลับเป็น Pending ไม่มีไฟล์, ffmpeg ถูกหยุดด้วย `q`, helper ที่ถูก kill ทำให้ ffmpeg ตายตาม และ helper ตัวถัดไปตัดสินไฟล์ที่ค้าง, helper ที่เริ่มใหม่อัดส่วนที่ 2, ดิสก์เต็มได้ WARN ครั้งเดียว, ffmpeg ที่จบเองไม่ถูกเปิดซ้ำ, ลบไฟล์ตามอายุและของ run ที่ถูก prune, engine จริง: run ที่ Dead มีวิดีโอ ส่วน run ที่ Succeeded ไม่มี |
+| `test_17_screen` | Phase 2B B1: migrate v3 → v4, หา ffmpeg (`ORCH_FFMPEG` / PATH), ปฏิเสธ session 0, helper หนึ่งตัวต่อคิว (ยึดแถวที่ stale หรือ pid ตายแล้ว), CLI `screen` exit 2 / 3, heartbeat และหยุดด้วย CTRL_BREAK, `WinJob(kill_on_close=True)` ฆ่าลูกเมื่อเจ้าของตาย ส่วนค่าเริ่มต้นไม่ฆ่า · B2 (ใช้ ffmpeg ปลอม: สคริปต์ Python ที่เปิดผ่าน `.bat` บันทึก pid/argv และจบเมื่อได้ `q`): run ที่ Failed/Dead มีไฟล์และ log `screen recording kept`, Succeeded/Cancelled/กลับเป็น Pending ไม่มีไฟล์, ffmpeg ถูกหยุดด้วย `q`, helper ที่ถูก kill ทำให้ ffmpeg ตายตาม และ helper ตัวถัดไปตัดสินไฟล์ที่ค้าง, helper ที่เริ่มใหม่อัดส่วนที่ 2, ดิสก์เต็มได้ WARN ครั้งเดียว, ffmpeg ที่จบเองไม่ถูกเปิดซ้ำ, ลบไฟล์ตามอายุและของ run ที่ถูก prune, engine จริง: run ที่ Dead มีวิดีโอ ส่วน run ที่ Succeeded ไม่มี · B3: `screen_watch` ต่ออายุ 30 วินาที และมี audit `screen` หนึ่งแถวต่อการดูหนึ่งรอบ, viewer ถูกปฏิเสธและมี audit `denied`, คิวที่ไม่มี helper ไม่ถูกเขียน, ภาพสดเปิดเฉพาะตอนที่มีคนดูและมีงานรัน, ปิดทันทีเมื่องานจบ และปิดภายในประมาณ 2 วินาทีหลัง `watch_until` หมด (ภาพถูกลบ), ภาพที่ค้างถูกลบ, ffmpeg ที่จบเองรอก่อนเปิดใหม่, helper จริงเปิดภาพสดและหยุด ffmpeg พร้อมลบภาพตอนหยุด |
 
 ## 18. ส่วนที่เพิ่มหรือตีความจาก SPEC
 

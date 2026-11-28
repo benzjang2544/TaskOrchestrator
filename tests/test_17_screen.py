@@ -184,7 +184,7 @@ def on_stdin():
         open(state + ".quit", "w").close()
         os._exit(0)
 threading.Thread(target=on_stdin, daemon=True).start()
-time.sleep(float(args[args.index("-t") + 1]))
+time.sleep(float(args[args.index("-t") + 1]) if "-t" in args else 3600)
 """
 
 
@@ -232,6 +232,11 @@ class VideoCase(DBTestCase):
         path = wait_until(lambda: os.path.exists(self.fake(rid, n)) and self.fake(rid, n), timeout=15)
         with open(path) as f:
             return int(f.read())
+
+    @staticmethod
+    def read(path) -> str:
+        with open(path) as f:
+            return f.read()
 
     def videos_of(self, rid) -> list[str]:
         return [os.path.basename(p) for r, _n, _rec, p in orch.video_files() if r == rid]
@@ -376,7 +381,7 @@ class TestScreenRecorder(VideoCase):
         rec = self.recorder()
         rec.tick()
         rec.tick()
-        self.assertIsNone(rec.proc)
+        self.assertIsNone(rec.ff)
         self.assertEqual(self.videos_of(rid), [])
         self.assertEqual(sum("screen recording skipped" in m for m in self.log_lines(rid)), 1)
 
@@ -388,15 +393,133 @@ class TestScreenRecorder(VideoCase):
         rid = self.running_run()
         rec = self.recorder()
         rec.tick()
-        wait_until(lambda: rec.proc.poll() is not None)
+        wait_until(lambda: rec.ff.exited() is not None)
         for _ in range(3):
             rec.tick()
-        self.assertIsNone(rec.proc)
+        self.assertIsNone(rec.ff)
         with open(starts) as f:
             self.assertEqual(f.read().split(), ["start"])  # once per run, not every tick
         orch.finalize(self.con, rid, "exited", 1)
         rec.tick()
         self.assertEqual(self.videos_of(rid), [])
+
+
+class TestScreenWatch(DBTestCase):
+    """F5 screen_watch: operator only, keeps watch_until 30 s ahead, one audit row per viewing."""
+
+    def setUp(self):
+        super().setUp()
+        orch.set_web_user(self.con, "op@example.com", "operator")
+        orch.acquire_screen_helper(self.con, "ui", "host-a", os.getpid())
+
+    def watch_until(self):
+        return self.con.execute("SELECT watch_until FROM screen_helper WHERE queue='ui'").fetchone()[0]
+
+    def screen_audits(self):
+        return [a for a in orch.list_web_audit(self.con) if a["action"] == "screen"]
+
+    def test_operator_extends_and_audits_once_per_viewing(self):
+        state = orch.screen_watch(self.con, "ui", "op@example.com")
+        self.assertEqual(state, {"helper_running": True, "job_running": False})
+        until = orch.parse_ts(self.watch_until())
+        self.assertAlmostEqual((until - orch.now_dt()).total_seconds(), 30, delta=2)
+        for _ in range(3):  # the page asks every 2 s: same viewing
+            orch.screen_watch(self.con, "ui", "op@example.com")
+        self.assertEqual(len(self.screen_audits()), 1)
+        self.assertEqual(self.screen_audits()[0]["email"], "op@example.com")
+        self.con.execute("UPDATE screen_helper SET watch_until='2000-01-01 00:00:00'")  # the viewing ended
+        orch.screen_watch(self.con, "ui", "op@example.com")
+        self.assertEqual(len(self.screen_audits()), 2)
+        self.assertTrue(orch.screen_helper_states(self.con)[0]["watching"])
+
+    def test_viewer_is_denied_and_audited(self):
+        with self.assertRaisesRegex(orch.OrchError, "operator role required"):
+            orch.screen_watch(self.con, "ui", "someone@example.com")
+        self.assertIsNone(self.watch_until())
+        denied = orch.list_web_audit(self.con)[0]
+        self.assertEqual((denied["action"], denied["target"]), ("denied", "ui"))
+        self.assertEqual(self.screen_audits(), [])
+
+    def test_queue_without_helper(self):
+        self.assertEqual(orch.screen_watch(self.con, "other", "op@example.com"),
+                         {"helper_running": False, "job_running": False})
+        self.assertEqual(self.screen_audits(), [])  # nothing to look at
+
+
+@unittest.skipUnless(WIN, "screen capture is Windows only")
+class TestLiveView(VideoCase):
+    """LiveView.tick() in-process with the fake ffmpeg."""
+
+    def setUp(self):
+        super().setUp()
+        orch.set_web_user(self.con, "op@example.com", "operator")
+        orch.acquire_screen_helper(self.con, "ui", "host-a", os.getpid())
+        self.image = orch.live_image_path("ui")
+        self.live = orch.LiveView(self.con, "ui", self.ffmpeg)
+        self.addCleanup(self.live.stop)
+
+    def fake_live_pid(self):
+        path = os.path.join(self.state, "ui.jpg.pid")
+        wait_until(lambda: os.path.exists(path), timeout=15)
+        with open(path) as f:
+            return int(f.read())
+
+    def test_on_only_while_watched_and_a_job_runs(self):
+        orch.screen_watch(self.con, "ui", "op@example.com")
+        self.live.tick()
+        self.assertIsNone(self.live.ff, "no Running run: nothing to show")
+        rid = self.running_run()
+        self.live.tick()
+        pid = self.fake_live_pid()
+        self.assertTrue(os.path.exists(self.image))
+        with open(os.path.join(self.state, "ui.jpg.args")) as f:
+            args = f.read().split("\n")
+        self.assertEqual(args[args.index("-update") + 1], "1")
+        self.assertEqual(args[-1], self.image)
+        orch.finalize(self.con, rid, "exited", 0)  # the job ends before the watch does: off at once
+        self.live.tick()
+        self.assertIsNone(self.live.ff)
+        wait_until(lambda: not orch.pid_alive(pid))
+        self.assertTrue(os.path.exists(os.path.join(self.state, "ui.jpg.quit")))
+        self.assertFalse(os.path.exists(self.image))
+
+    def test_off_when_nobody_watches_any_more(self):
+        self.running_run()
+        self.con.execute("UPDATE screen_helper SET watch_until=?", (orch.add_seconds(orch.now_str(), 2),))
+        self.live.tick()
+        pid = self.fake_live_pid()
+        self.live.tick()
+        self.assertIsNotNone(self.live.ff)  # still watched
+        wait_until(lambda: (self.live.tick(), self.live.ff is None)[1], timeout=10)  # ~2 s, not the full 30 s
+        wait_until(lambda: not orch.pid_alive(pid))
+        self.assertFalse(os.path.exists(self.image))
+
+    def test_no_watch_no_ffmpeg_and_leftover_image_removed(self):
+        self.running_run()
+        os.makedirs(orch.screen_dir(), exist_ok=True)
+        with open(self.image, "wb") as f:
+            f.write(b"old frame of a helper that died")
+        self.live.tick()
+        self.assertIsNone(self.live.ff)
+        self.assertFalse(os.path.exists(self.image))
+
+    def test_failing_ffmpeg_waits_before_retrying(self):
+        starts = os.path.join(self.state, "starts.txt")
+        broken = os.path.join(self.tmp, "broken_ffmpeg.bat")
+        with open(broken, "w", encoding="ascii") as f:
+            f.write(f'@echo start>>"{starts}"\r\n@exit /b 1\r\n')
+        self.live.ffmpeg = broken
+        self.running_run()
+        orch.screen_watch(self.con, "ui", "op@example.com")
+        self.live.tick()
+        wait_until(lambda: self.live.ff.exited() is not None)
+        for _ in range(3):
+            self.live.tick()
+        with open(starts) as f:
+            self.assertEqual(f.read().split(), ["start"])
+        self.live.retry_at = 0  # LIVE_RETRY_SEC later
+        self.live.tick()
+        wait_until(lambda: self.read(starts).split() == ["start", "start"])
 
 
 @unittest.skipUnless(WIN, "screen recording is Windows only")
@@ -440,6 +563,21 @@ class TestScreenHelperProcess(VideoCase):
         self.assertIn(f"screen recording kept: run-{bad}-1.mp4", self.log_lines(bad))
         self.assertEqual(self.stop_engine(engine), 0)
         self.assertEqual(self.stop_engine(helper), 0)
+
+    def test_helper_serves_the_live_view_and_cleans_up_on_stop(self):
+        orch.set_web_user(self.con, "op@example.com", "operator")
+        rid = self.running_run()
+        helper = self.start_helper()
+        wait_until(lambda: orch.screen_helper_states(self.con), timeout=15)
+        orch.screen_watch(self.con, "ui", "op@example.com")
+        image = orch.live_image_path("ui")
+        wait_until(lambda: os.path.exists(image), timeout=15)
+        pid_file = os.path.join(self.state, "ui.jpg.pid")
+        live_pid = int(wait_until(lambda: os.path.exists(pid_file) and self.read(pid_file)))
+        self.assertEqual(self.stop_engine(helper), 0)
+        self.assertFalse(orch.pid_alive(live_pid))
+        self.assertFalse(os.path.exists(image))
+        self.assertEqual(self.videos_of(rid), [f"run-{rid}-1.rec.mp4"])  # run still Running: undecided
 
 
 if __name__ == "__main__":
