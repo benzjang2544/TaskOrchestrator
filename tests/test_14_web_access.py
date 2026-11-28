@@ -26,7 +26,7 @@ class TestWebAccess(DBTestCase):
         old.close()
         con = orch.connect(path)
         try:
-            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], orch.SCHEMA_VERSION)
             self.assertEqual(orch.get_job(con, "a")["remote_run"], 0)
             self.assertEqual(con.execute("SELECT COUNT(*) FROM job_run").fetchone()[0], 1)
             self.assertEqual(orch.list_web_users(con), [])

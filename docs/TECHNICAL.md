@@ -77,10 +77,11 @@ Orch เป็นตัวตั้งเวลารันงานแทน Wi
 | `orch_gui.py` | GUI (tkinter) เรียกฟังก์ชันใน `orch.py` เท่านั้น ไม่มี business logic ของตัวเอง |
 | `orch_web.py` | เว็บ (`http.server`, Phase 2) เรียกฟังก์ชันใน `orch.py` เท่านั้น `orch.py web` import แบบ lazy |
 | `tools/backup_db.py` | สคริปต์ backup `orch.db` (ใช้เป็นงานชนิด `python` ใน Orch ไม่ได้ import `orch.py`) |
-| `tests/` | ชุดทดสอบ `unittest` (`helpers.py` + `test_01` ถึง `test_16`) |
+| `tests/` | ชุดทดสอบ `unittest` (`helpers.py` + `test_01` ถึง `test_17`) |
 | `*.bat` | ตัวเปิดโปรแกรมสำหรับผู้ใช้ (ASCII + CRLF) |
 | `setup.ps1` / `uninstall.ps1` | ตัวติดตั้งและตัวถอนการติดตั้ง (UTF-8 **with BOM** + CRLF เพราะ PowerShell 5.1 อ่านไฟล์ที่ไม่มี BOM เป็น ANSI ทำให้ข้อความภาษาไทยเพี้ยน) |
 | `logs/engine-<queue>.log` | log ของ engine (สร้างข้างไฟล์ DB) |
+| `logs/screen-<queue>.log` | log ของ screen helper (Phase 2B) |
 
 `orch.py` เรียงเป็นส่วน ๆ ตามลำดับนี้
 
@@ -95,6 +96,7 @@ Orch เป็นตัวตั้งเวลารันงานแทน Wi
 | Lifecycle | `run_job`, `finalize`, `requeue`, `process_one` |
 | Scheduler | `scheduler_tick`, `_fire_schedule`, `fire_startup`, `prune`, `SchedulerThread` |
 | Engine | `acquire_lock`, `heartbeat_lock`, `release_lock`, `request_engine_stop`, `engine_stop_requested`, `engine_states`, `recover`, `setup_engine_logging`, `run_engine` |
+| Screen helper (Phase 2B) | `find_ffmpeg`, `session_id`, `check_screen_session`, `acquire_screen_helper`, `heartbeat_screen_helper`, `release_screen_helper`, `screen_helper_states`, `run_screen_helper` |
 | `_exec` | `exec_main`, `exec_sql`, `exec_http`, `resolve_secret`, `split_sqlite_statements`, `redact_url` |
 | install-startup | `build_startup_script`, `engine_executable`, `startup_task_name`, `cmd_install_startup` |
 | CLI | `build_parser`, `cmd_*`, `main` |
@@ -104,15 +106,16 @@ Orch เป็นตัวตั้งเวลารันงานแทน Wi
 
 ## 4. Data model
 
-schema อยู่ในตัวแปร `SCHEMA` และถูกสร้างอัตโนมัติเมื่อ `connect()` พบว่า `PRAGMA user_version` น้อยกว่า `SCHEMA_VERSION` (ปัจจุบันคือ 3)
+schema อยู่ในตัวแปร `SCHEMA` และถูกสร้างอัตโนมัติเมื่อ `connect()` พบว่า `PRAGMA user_version` น้อยกว่า `SCHEMA_VERSION` (ปัจจุบันคือ 4)
 
 `init_db` ทำงานใน transaction เดียว: สร้างตารางที่ยังไม่มี (`IF NOT EXISTS`) แล้ว migrate ทีละขั้นแบบตรวจก่อนทำ จึงเรียกซ้ำได้
 และปลอดภัยถ้าหลายโปรเซสเปิด DB เก่าพร้อมกัน
 - v1 → v2: `ALTER TABLE engine_lock ADD COLUMN stop_requested` (ตรวจด้วย `PRAGMA table_info` ก่อน)
 - v2 → v3 (Phase 2): `ALTER TABLE job_def ADD COLUMN remote_run` และสร้างตาราง `web_user`, `web_audit`
+- v3 → v4 (Phase 2B): สร้างตาราง `screen_helper` (`queue`, `host`, `pid`, `heartbeat`, `watch_until`) แถวละหนึ่ง helper ต่อคิว ไม่แก้ตารางเดิม
 
 engine รุ่นเก่า (v1) ยังใช้ DB v2 ได้ เพราะ `acquire_lock` ระบุชื่อคอลัมน์ และคอลัมน์ใหม่มีค่าเริ่มต้นเป็น 0
-ในทำนองเดียวกัน `orch.py` รุ่นก่อน Phase 2 ยังเปิด DB v3 ได้ (มอง `remote_run` และตารางใหม่ข้ามไป) จึงย้อนโค้ดกลับได้โดยไม่ต้อง restore DB
+ในทำนองเดียวกัน `orch.py` รุ่นก่อน Phase 2 ยังเปิด DB v3 ได้ (มอง `remote_run` และตารางใหม่ข้ามไป) และรุ่นก่อน 2B ก็เปิด DB v4 ได้ (มอง `screen_helper` ข้ามไป) จึงย้อนโค้ดกลับได้โดยไม่ต้อง restore DB
 
 ### `job_def` — นิยามงาน
 
@@ -484,15 +487,16 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `LOCK_STALE_SEC` | 30 s | heartbeat ของ lock เก่ากว่านี้ถือว่า engine ตายแล้ว |
 | `SchedulerThread.TICK` / `PRUNE_EVERY` | 1 s / 3600 s | ความถี่ของ scheduler / prune |
 | `EXEC_MAX_ROWS` / `HTTP_MAX_BODY_CHARS` | 200 / 4000 | แถว SQL ที่พิมพ์ต่อชุด / ความยาว body ของ http ที่ log |
+| `SCREEN_STALE_SEC` / `SCREEN_HEARTBEAT_EVERY` | 30 s / 5 s | heartbeat ของ screen helper เก่ากว่านี้ถือว่าไม่ทำงาน / ความถี่ heartbeat |
 | `ENGINE_RELAUNCH_MIN` | 5 นาที | ช่วงของ trigger ที่ทำซ้ำใน install-startup |
 | `REFRESH_MS` / `RUNS_LIMIT` (GUI) | 2000 / 200 | ความถี่ refresh / จำนวน run ที่แสดง |
 
 | Exit code | ความหมาย |
 |---|---|
 | 0 | สำเร็จ |
-| 2 | input ผิด หรือหา job/run ไม่เจอ (`OrchError` และ error ของ argparse) รวมถึง `stop-engine` ที่ไม่มี engine รันอยู่ หรือ engine ไม่หยุดภายใน `--wait` |
-| 3 | `engine`: มี engine ของคิวนี้รันอยู่แล้ว |
-| 4 | `engine`: lock ถูก engine อื่นยึดไประหว่างทำงาน |
+| 2 | input ผิด หรือหา job/run ไม่เจอ (`OrchError` และ error ของ argparse) รวมถึง `stop-engine` ที่ไม่มี engine รันอยู่ หรือ engine ไม่หยุดภายใน `--wait` และ `screen` ที่หา ffmpeg ไม่เจอหรือรันใน session 0 |
+| 3 | `engine` / `screen`: มี engine หรือ helper ของคิวนี้รันอยู่แล้ว |
+| 4 | `engine` / `screen`: lock หรือแถวของ helper ถูกตัวอื่นยึดไประหว่างทำงาน |
 
 ## 17. การทดสอบ
 
@@ -522,6 +526,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `test_14_web_access` | Phase 2: migrate v2 → v3, `remote_run`, บทบาทเว็บ, กฎของ `web_enqueue`/`web_cancel` และ audit, CLI `web-user` |
 | `test_15_web` | Phase 2 S2: เว็บโหมด `local` ผ่าน HTTP จริง (port สุ่ม): หน้าเว็บ + security header, `/api/state` ไม่ส่ง params, log + ขีดจำกัด 500 บรรทัด, input ผิดได้ 400/404, ทุก POST ได้ 403 โดยไม่มีอะไรเปลี่ยน, `orch.py web` ไม่ยอมเริ่มถ้าไม่ได้ตั้งค่า |
 | `test_16_web_auth` | Phase 2 S3: ตรวจ JWT ด้วย RSA key ทดสอบ (สร้างใน test): ไม่มี token / ลายเซ็นปลอม / แก้ payload / alg อื่น / aud, iss ผิด / หมดอายุ / ไม่มี email ต้องได้ 401, cache และการดึง key ใหม่, header อีเมลอย่างเดียวไม่ผ่าน, viewer สั่งไม่ได้ (403 + audit), operator สั่งรันและยกเลิกได้, CSRF |
+| `test_17_screen` | Phase 2B B1: migrate v3 → v4, หา ffmpeg (`ORCH_FFMPEG` / PATH), ปฏิเสธ session 0, helper หนึ่งตัวต่อคิว (ยึดแถวที่ stale หรือ pid ตายแล้ว), CLI `screen` exit 2 / 3, heartbeat และหยุดด้วย CTRL_BREAK, `WinJob(kill_on_close=True)` ฆ่าลูกเมื่อเจ้าของตาย ส่วนค่าเริ่มต้นไม่ฆ่า |
 
 ## 18. ส่วนที่เพิ่มหรือตีความจาก SPEC
 

@@ -28,7 +28,7 @@ if __name__ == "__main__":
     # a second copy whose OrchError main() cannot catch.
     sys.modules.setdefault("orch", sys.modules[__name__])
 
-SCHEMA_VERSION = 3  # 2: engine_lock.stop_requested; 3: job_def.remote_run, web_user, web_audit
+SCHEMA_VERSION = 4  # 2: engine_lock.stop_requested; 3: job_def.remote_run, web_user, web_audit; 4: screen_helper
 TS_FMT = "%Y-%m-%d %H:%M:%S"
 ORCH_FILE = os.path.abspath(__file__)
 
@@ -328,6 +328,14 @@ CREATE TABLE IF NOT EXISTS web_audit (
     action TEXT NOT NULL,
     target TEXT NOT NULL,
     result TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS screen_helper (
+    queue       TEXT PRIMARY KEY,
+    host        TEXT NOT NULL,
+    pid         INTEGER NOT NULL,
+    heartbeat   TEXT NOT NULL,
+    watch_until TEXT
 );
 """
 
@@ -996,11 +1004,13 @@ class WinJob:
     """Windows Job Object containing a run's process tree.
 
     `taskkill /T` follows parent pids, so a grandchild whose parent already exited escapes it;
-    every descendant stays in the job, so TerminateJobObject still reaches it. No
+    every descendant stays in the job, so TerminateJobObject still reaches it. By default no
     KILL_ON_JOB_CLOSE: a normal exit or an engine crash must not kill leftover processes.
+    `kill_on_close=True` (the screen helper's ffmpeg) does the opposite: when the last handle closes,
+    including when its owner dies, everything in the job is killed.
     """
 
-    def __init__(self, proc: subprocess.Popen):
+    def __init__(self, proc: subprocess.Popen, kill_on_close: bool = False):
         import ctypes
         from ctypes import wintypes
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1013,10 +1023,37 @@ class WinJob:
         self.handle = k32.CreateJobObjectW(None, None)
         if not self.handle:
             raise OSError(ctypes.get_last_error(), "CreateJobObject failed")
+        if kill_on_close:
+            self._set_kill_on_close(ctypes, wintypes)
         if not k32.AssignProcessToJobObject(self.handle, int(proc._handle)):
             err = ctypes.get_last_error()
             self.close()
             raise OSError(err, "AssignProcessToJobObject failed")
+
+    def _set_kill_on_close(self, ctypes, wintypes) -> None:
+        class IoCounters(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ulonglong) for n in ("r_ops", "w_ops", "o_ops", "r_bytes", "w_bytes", "o_bytes")]
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BasicLimits), ("IoInfo", IoCounters),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        info = ExtendedLimits()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        k32 = self._k32
+        k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        if not k32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):  # Extended
+            err = ctypes.get_last_error()
+            self.close()
+            raise OSError(err, "SetInformationJobObject failed")
 
     def terminate(self) -> None:
         if self.handle:
@@ -1563,6 +1600,128 @@ def run_engine(queue: str, poll: float = 1.0) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Screen helper (Phase 2B): `orch.py screen --queue Q` in the signed-in user's session. It only reads
+# job_run, so the engine is unchanged; if the helper is down the queue runs as usual, just unrecorded.
+# ---------------------------------------------------------------------------
+
+SCREEN_STALE_SEC = 30
+SCREEN_HEARTBEAT_EVERY = 5.0
+
+
+def find_ffmpeg() -> str:
+    """ffmpeg.exe from $ORCH_FFMPEG, else PATH. Orch does not ship ffmpeg (its usual builds are GPL)."""
+    configured = os.environ.get("ORCH_FFMPEG", "").strip()
+    if configured:
+        if not os.path.isfile(configured):
+            raise OrchError(f"ORCH_FFMPEG {configured!r} is not a file")
+        return os.path.abspath(configured)
+    found = shutil.which("ffmpeg")
+    if not found:
+        raise OrchError("ffmpeg not found: install it (e.g. winget install Gyan.FFmpeg) and reopen the terminal,"
+                        " or set ORCH_FFMPEG to the full path of ffmpeg.exe")
+    return os.path.abspath(found)
+
+
+def session_id() -> int | None:
+    """Windows session of this process (0 = services / SYSTEM, which have no desktop); None if unknown."""
+    if not IS_WIN:
+        return None
+    import ctypes
+    from ctypes import wintypes
+    sid = wintypes.DWORD()
+    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
+        return None
+    return sid.value
+
+
+def check_screen_session(sid: int | None) -> None:
+    if not IS_WIN:
+        raise OrchError("screen capture is Windows only")
+    if sid == 0:
+        raise OrchError("screen capture needs the signed-in user's session: session 0 (SYSTEM / boot engine)"
+                        " has no desktop; install the helper with a logon trigger")
+
+
+def acquire_screen_helper(con, queue: str, host: str, pid: int) -> None:
+    """One helper per queue, like the engine lock (a dead helper of this host is taken over at once)."""
+    with tx(con):
+        row = con.execute("SELECT * FROM screen_helper WHERE queue=?", (queue,)).fetchone()
+        fresh_after = fmt_ts(now_dt() - dt.timedelta(seconds=SCREEN_STALE_SEC))
+        dead = row and row["host"] == host and not pid_alive(row["pid"])
+        if row and (row["host"], row["pid"]) != (host, pid) and row["heartbeat"] > fresh_after and not dead:
+            raise OrchError(f"a screen helper for queue {queue!r} is already running "
+                            f"(host {row['host']}, pid {row['pid']}, heartbeat {row['heartbeat']})")
+        con.execute("INSERT OR REPLACE INTO screen_helper(queue, host, pid, heartbeat, watch_until)"
+                    " VALUES(?,?,?,?,?)", (queue, host, pid, now_str(), row["watch_until"] if row else None))
+
+
+def heartbeat_screen_helper(con, queue: str, host: str, pid: int) -> bool:
+    """Refresh our row. False if another helper took it over."""
+    return con.execute("UPDATE screen_helper SET heartbeat=? WHERE queue=? AND host=? AND pid=?",
+                       (now_str(), queue, host, pid)).rowcount > 0
+
+
+def release_screen_helper(con, queue: str, host: str, pid: int) -> None:
+    con.execute("DELETE FROM screen_helper WHERE queue=? AND host=? AND pid=?", (queue, host, pid))
+
+
+def screen_helper_states(con) -> list[dict]:
+    """Per queue with a helper row: is it running (fresh heartbeat) and is someone watching the live view?"""
+    now = now_str()
+    fresh_after = fmt_ts(now_dt() - dt.timedelta(seconds=SCREEN_STALE_SEC))
+    return [{"queue": r["queue"], "running": r["heartbeat"] > fresh_after, "host": r["host"], "pid": r["pid"],
+             "heartbeat": r["heartbeat"], "watching": bool(r["watch_until"] and r["watch_until"] > now)}
+            for r in con.execute("SELECT * FROM screen_helper ORDER BY queue").fetchall()]
+
+
+def run_screen_helper(queue: str, poll: float = 1.0) -> int:
+    check_screen_session(session_id())
+    ffmpeg = find_ffmpeg()
+    log_path = setup_file_logging(f"screen-{re.sub(r'[^A-Za-z0-9_.-]', '_', queue)}")
+    import socket  # local import, as in run_engine
+    host, pid = socket.gethostname(), os.getpid()
+    con = connect()
+    try:
+        acquire_screen_helper(con, queue, host, pid)
+    except OrchError as e:
+        log.error("%s", e)
+        con.close()
+        return EXIT_LOCKED
+    log.info("screen helper for queue %r started (pid %d, ffmpeg %s, db %s, log %s)",
+             queue, pid, ffmpeg, db_path(), log_path)
+    stop = threading.Event()
+
+    def on_signal(signum, _frame):
+        if not stop.is_set():
+            log.warning("signal %s received: shutting down", signum)
+        stop.set()
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), on_signal)
+
+    lost = False
+    last_beat = time.monotonic()
+    try:
+        while not stop.is_set():
+            if time.monotonic() - last_beat >= SCREEN_HEARTBEAT_EVERY:
+                last_beat = time.monotonic()
+                try:
+                    if not heartbeat_screen_helper(con, queue, host, pid):
+                        log.error("screen helper of queue %r was taken over by another helper: stopping", queue)
+                        lost = True
+                        break
+                except sqlite3.Error:
+                    log.exception("heartbeat failed")
+            stop.wait(poll)
+    finally:
+        if not lost:
+            release_screen_helper(con, queue, host, pid)
+        con.close()
+        log.info("screen helper for queue %r stopped", queue)
+    return EXIT_LOCK_LOST if lost else 0
+
+
+# ---------------------------------------------------------------------------
 # `_exec sql|http` — runs inside the job's child process (params from ORCH_PARAMS)
 # ---------------------------------------------------------------------------
 
@@ -2072,6 +2231,10 @@ def cmd_engine(args) -> int:
     return run_engine(args.queue, args.poll)
 
 
+def cmd_screen(args) -> int:
+    return run_screen_helper(args.queue, args.poll)
+
+
 def cmd_stop_engine(args) -> int:
     con = connect()
     lock = request_engine_stop(con, args.queue)
@@ -2210,6 +2373,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--queue", default="default")
     sp.add_argument("--poll", type=float, default=1.0, help="idle poll interval seconds")
     sp.set_defaults(func=cmd_engine)
+
+    sp = sub.add_parser("screen", help="screen helper of a queue (signed-in session): records failed runs, live view")
+    sp.add_argument("--queue", default="ui")
+    sp.add_argument("--poll", type=float, default=1.0, help="seconds between checks")
+    sp.set_defaults(func=cmd_screen)
 
     sp = sub.add_parser("stop-engine", help="ask the running engine of a queue to shut down gracefully")
     sp.add_argument("--queue", default="default")
