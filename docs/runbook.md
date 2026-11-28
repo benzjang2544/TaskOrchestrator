@@ -1,6 +1,6 @@
-# Runbook: Orch (engine + หน้าเว็บ Phase 2)
+# Runbook: Orch (engine + หน้าเว็บ + วิดีโอและหน้าจอสด, Phase 2)
 
-Level: R · เขียนเมื่อ 2026-11-28 · สถานะ: **ร่าง ยังไม่ผ่าน GATE B** (ช่องที่มี `<...>` ให้แต่ละองค์กรกรอกตอนติดตั้ง)
+Level: R · เขียนเมื่อ 2026-11-28 (เพิ่มส่วน 2B: ตัวจับภาพ วันเดียวกัน) · สถานะ: **ร่าง ยังไม่ผ่าน GATE B** (ช่องที่มี `<...>` ให้แต่ละองค์กรกรอกตอนติดตั้ง)
 
 เอกสารนี้ใช้กับเครื่องที่ติดตั้ง Orch ไว้แล้ว รายละเอียดการตั้งค่าอยู่ใน `docs/MANUAL.md` ส่วนการทำงานภายในอยู่ใน `docs/TECHNICAL.md`
 
@@ -21,11 +21,16 @@ Level: R · เขียนเมื่อ 2026-11-28 · สถานะ: **ร�
 |---|---|---|---|
 | engine ของแต่ละคิว | `Orch Engine (<คิว>)` | SYSTEM (boot) หรือ user ของ robot (logon) | `C:\Orch\logs\engine-<คิว>.log` |
 | หน้าเว็บ | `Orch Web` | SYSTEM (boot) | `C:\Orch\logs\web.log` |
+| ตัวจับภาพ (วิดีโอ + หน้าจอสด) ของคิว เช่น `ui` | `Orch Screen (<คิว>)` | user ของ robot (logon) เหมือน engine คิวนั้น | `C:\Orch\logs\screen-<คิว>.log` และ `ffmpeg-<คิว>.log` |
+| ffmpeg (โปรแกรมภายนอก ไม่ใช่ส่วนของ Orch) | ถูกเปิดโดยตัวจับภาพ | user ของ robot | ใน `ffmpeg-<คิว>.log` |
 | Tunnel | service `cloudflared` (ไม่ใช่ส่วนของ Orch) | LocalSystem | Event Viewer ของ service |
 | ฐานข้อมูล | `C:\Orch\orch.db` (+ `-wal`, `-shm`) | | |
+| วิดีโอของงานที่ล้มเหลว / ภาพสด | `C:\Orch\videos\run-<id>-<n>.mp4` / `C:\Orch\screen\<คิว>.jpg` (มีเฉพาะตอนมีคนดู) | | |
 | ติดตั้ง/ถอน | `C:\Orch\logs\setup-*.log`, `uninstall-*.log` | | |
 
-ค่าที่ตั้งไว้ระดับเครื่อง (ไม่ใช่ความลับ): `ORCH_WEB_TEAM`, `ORCH_WEB_AUD`
+ค่าที่ตั้งไว้ระดับเครื่อง (ไม่ใช่ความลับ): `ORCH_WEB_TEAM`, `ORCH_WEB_AUD` และถ้าใช้ตัวจับภาพ `ORCH_FFMPEG` (path ของ ffmpeg.exe ถ้าไม่ได้อยู่ใน PATH ของ user ของ robot)
+และ `ORCH_VIDEO_DAYS` (จำนวนวันที่เก็บวิดีโอ ค่าเริ่มต้น 7)
+เวอร์ชันของ ffmpeg ที่ติดตั้ง: `<เช่น 9.1 Gyan full build, ติดตั้งเมื่อ ...>` (ตรวจด้วย `ffmpeg -version` ในนามของ user ของ robot)
 ความลับมีตัวเดียวคือ token ของ Tunnel ซึ่งอยู่ใน service ของ `cloudflared` เท่านั้น **ห้ามคัดลอกลงเอกสาร, chat หรือ repo**
 
 ## 3. ตรวจว่าระบบปกติ
@@ -33,11 +38,15 @@ Level: R · เขียนเมื่อ 2026-11-28 · สถานะ: **ร�
 ทำทุกเช้าหรือเมื่อมีคนแจ้ง (PowerShell แบบ Administrator):
 
 ```powershell
-Get-ScheduledTask 'Orch Engine (*)', 'Orch Web' | Select TaskName, State      # ต้องเป็น Running
+Get-ScheduledTask 'Orch Engine (*)', 'Orch Web', 'Orch Screen (*)' -ErrorAction SilentlyContinue | Select TaskName, State   # ต้องเป็น Running
 Get-Service cloudflared | Select Status                                       # ต้องเป็น Running
 cd C:\Orch; python orch.py runs --limit 20                                     # มีงานจบเป็น Succeeded ตามรอบ
 Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/state            # ต้องได้ 401 (เว็บทำงานและตรวจการล็อกอิน)
+Get-Content C:\Orch\logs\screen-ui.log -Tail 5                                 # ถ้าใช้ตัวจับภาพ: ไม่มี ERROR / not started
+"{0:N0} MB" -f ((Get-ChildItem C:\Orch\videos -File | Measure-Object Length -Sum).Sum / 1MB)   # ขนาดวิดีโอที่เก็บอยู่
 ```
+
+บนหน้าเว็บ (operator): หน้า **ภาพรวม** การ์ดของคิว `ui` ต้องขึ้น "ตัวจับภาพ ● ทำงาน" และป้ายมุมขวาบนต้องไม่เป็นสีส้ม "ข้อมูลเก่า"
 
 สัญญาณผิดปกติ:
 - GUI แถบบนเป็น `○ stopped` นานเกิน 5 นาที (task เปิด engine ใหม่ทุก 5 นาที)
@@ -45,6 +54,10 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/state            # 
 - `Dead` ใหม่ ๆ ใน `orch.py runs --status Dead`
 - ใน log มีคำว่า `database is locked`, `Traceback`, `engine error` หรือใน `web.log` มี status `500`
 - `Invoke-WebRequest` ด้านบนได้ **200** แทน 401 = **เว็บไม่ตรวจการล็อกอิน ให้ปิดเว็บทันที** (หัวข้อ 4)
+- ตัวจับภาพ: `screen-<คิว>.log` มี `not started` (เช่นหา ffmpeg ไม่เจอ) หรือ `recording failed`, `ffmpeg-<คิว>.log` มีข้อความ (ปกติว่าง),
+  log ของ run มี `screen recording skipped` หรือ `screen recording stopped` (ดิสก์ว่างต่ำกว่า 2,000 MB)
+- งานคิว `ui` ที่ล้มเหลวแต่ไม่มีวิดีโอ ทั้งที่ตัวจับภาพทำงาน (ดูหัวข้อ 7)
+- มี `ffmpeg.exe` ค้างใน Task Manager ทั้งที่ไม่มีงานรันและไม่มีคนดูหน้าจอสดนานเกิน 1 นาที
 
 ตอนนี้ Orch ไม่ส่งแจ้งเตือนเอง ถ้าต้องการ ให้สร้าง Job ที่ตรวจข้อข้างบนแล้วส่งอีเมลหรือข้อความ (เป็น change request แยก)
 
@@ -59,10 +72,12 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/state            # 
 | ตัดการเข้าจากอินเทอร์เน็ตทั้งหมด | ปิด Tunnel หรือ Access application ใน Cloudflare dashboard หรือ `Stop-Service cloudflared` |
 | เปิดหน้าเว็บกลับ | `Enable-ScheduledTask 'Orch Web'; Start-ScheduledTask 'Orch Web'` |
 | ให้เว็บอ่านค่า `ORCH_WEB_*` ใหม่ | `Stop-ScheduledTask 'Orch Web'; Start-ScheduledTask 'Orch Web'` |
+| **ปิดวิดีโอและหน้าจอสด** | `Disable-ScheduledTask 'Orch Screen (ui)'; Stop-ScheduledTask 'Orch Screen (ui)'` (ffmpeg หยุดตาม engine และงานทำต่อตามปกติ) |
+| เปิดตัวจับภาพกลับ / ให้อ่าน `ORCH_FFMPEG` หรือ `ORCH_VIDEO_DAYS` ใหม่ | `Enable-ScheduledTask 'Orch Screen (ui)'; Stop-ScheduledTask 'Orch Screen (ui)'; Start-ScheduledTask 'Orch Screen (ui)'` |
 | ก่อน reboot เครื่อง | `stop-engine` ทุกคิวที่มีงานสำคัญกำลังรัน (reboot = หยุดกะทันหัน งานที่รันอยู่จะเป็น `engine lost`) |
 
 **ห้าม** ใช้ End ใน Task Scheduler, `Stop-ScheduledTask` หรือ kill กับ **engine** (งานจะจบเป็น `engine lost` และโปรเซสลูกอาจค้าง)
-กับ `Orch Web` ใช้ได้ เพราะเว็บไม่ได้ถืองานไว้
+กับ `Orch Web` และ `Orch Screen (*)` ใช้ได้ เพราะทั้งสองไม่ได้ถืองานไว้ ถ้าหยุดตัวจับภาพระหว่างอัด ส่วนที่อัดได้แล้วยังเปิดได้ และตัวจับภาพตัวถัดไปจะตัดสินว่าเก็บหรือลบ
 
 ## 5. สิทธิ์ (access list)
 
@@ -71,8 +86,11 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/state            # 
 | Administrators ของเครื่อง | ทุกอย่าง รวมถึงแก้ไฟล์ใน `C:\Orch` | Windows |
 | account ใน `setup.bat -AllowUser` และ user ของ engine แบบ logon | เขียน `C:\Orch` ได้ = **เท่ากับ admin ของเครื่อง** | `setup.bat` |
 | คนที่ผ่าน Cloudflare Access | เปิดหน้าเว็บ (viewer: ดูอย่างเดียว) | Access policy ใน Cloudflare |
-| operator ของเว็บ | สั่งรัน Job ที่เปิด Remote run และยกเลิกงาน | `python orch.py web-user operator EMAIL` |
+| operator ของเว็บ | สั่งรัน Job ที่เปิด Remote run, ยกเลิกงาน, **ดูหน้าจอสดและวิดีโอ** (อาจมีข้อมูลลูกค้า) | `python orch.py web-user operator EMAIL` |
 | Job ที่สั่งจากเว็บได้ | เฉพาะที่เปิด Remote run | GUI หรือ `orch.py change <job> --remote-run` บนเครื่องเท่านั้น |
+| ไฟล์ใน `C:\Orch\videos`, `C:\Orch\screen` | SYSTEM, Administrators และ user ของ robot เท่านั้น (ผู้ใช้อื่นบนเครื่องเปิดไม่ได้) | `setup.ps1` ตั้งให้ทุกครั้งที่รัน |
+
+ทุกการดูหน้าจอสด (`screen`) และวิดีโอ (`video`) อยู่ใน `python orch.py web-user audit` พร้อมอีเมลและเวลา
 
 ดูรายชื่อปัจจุบัน: `python orch.py web-user list` · ดูว่าใครสั่งอะไรจากเว็บ: `python orch.py web-user audit`
 ถอด operator: `python orch.py web-user remove EMAIL` (มีผลกับ request ถัดไปทันที ไม่ต้องรีสตาร์ท)
@@ -83,7 +101,8 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/state            # 
 - **อะไร:** `C:\Orch\orch.db` (Job, schedule, ประวัติ run, log, ผู้ใช้เว็บ และ audit) ไฟล์อื่นได้จาก zip ของ Orch
 - **อย่างไร:** งาน Orch ที่รัน `tools\backup_db.py` ทุกคืน (สร้างเองครั้งเดียวตาม `docs/MANUAL.md` §10.6) เก็บสำเนาล่าสุด N ชุด
 - **เก็บที่ไหน:** `<โฟลเดอร์ backup บนเครื่อง>` และสำเนานอกเครื่อง `<ที่เก็บนอกเครื่อง>` (MANUAL §10.6.4)
-- **ก่อนอัปเดตเป็น Phase 2 (schema v3):** สั่ง backup ด้วยมือหนึ่งครั้งก่อนรัน `setup.bat` เพราะ migrate แล้วย้อน DB ไม่ได้นอกจาก restore
+- **ก่อนอัปเดตเป็น Phase 2 (schema v3 สำหรับเว็บ และ v4 สำหรับตัวจับภาพ):** สั่ง backup ด้วยมือหนึ่งครั้งก่อนรัน `setup.bat` เพราะ migrate แล้วย้อน DB ไม่ได้นอกจาก restore
+- **วิดีโอไม่ถูก backup** โดยตั้งใจ (ข้อมูลชั่วคราวที่อาจมีข้อมูลลูกค้า) ถ้าต้องเก็บวิดีโอของงานไหนไว้เป็นหลักฐาน ให้คัดลอกออกเองก่อนครบ `ORCH_VIDEO_DAYS`
 - **restore:** หยุด engine ทุกคิว (Disable + `stop-engine`) และ `Orch Web` → คัดลอกไฟล์ backup ทับ `C:\Orch\orch.db` และลบ `orch.db-wal`, `orch.db-shm`
   → `python orch.py init` → เปิด task กลับ → ตรวจด้วย `python orch.py query` และ `runs`
 - **ผลการลอง restore:** ⏳ ยังไม่ได้ลอง (ต้องทำบนเครื่องจริงก่อน GATE B แล้วบันทึกวันที่และผลที่นี่)
@@ -100,12 +119,18 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/state            # 
 | ยกเลิกงาน UiPath ที่รันอยู่แล้ว robot ยังทำต่อ | ข้อจำกัดเดิม (TECHNICAL §19) Orch หยุดได้แค่ `UiRobot.exe` | หยุด job ใน UiPath Assistant เอง |
 | engine/เว็บเห็นข้อมูลไม่ตรงกัน, `taskkill` ค้าง, `WSAStartup failed 10107`, PowerShell ค้าง | security software sandbox Python (เช่น Comodo Auto-Containment) | ให้ IT ตั้ง exclusion ตาม MANUAL §1 แล้ว Reset Containment |
 | `database is locked` ใน log | มีโปรแกรมอื่นเปิด `orch.db` ค้าง หรือ DB อยู่บน network share | ปิดโปรแกรมนั้น ย้าย DB ไว้บนดิสก์ในเครื่อง |
+| หน้าเว็บขึ้น "ตัวจับภาพของคิวนี้ไม่ทำงาน" | task `Orch Screen (ui)` ไม่ได้รัน, user ของ robot ยังไม่ได้ login หรือตัวจับภาพไม่ยอมเริ่ม | ดู `screen-ui.log` บรรทัด `not started` ถ้าหา ffmpeg ไม่เจอ ให้ลง ffmpeg ในนามของ user นั้นหรือตั้ง `setx /M ORCH_FFMPEG` ถ้าเป็นเรื่อง session 0 ให้ติดตั้งใหม่ด้วย `setup-ui.bat -Screen` |
+| งานล้มเหลวแต่ไม่มีวิดีโอ | งานจบเร็วกว่า 1 วินาที, ตัวจับภาพไม่ได้รันตอนนั้น, ดิสก์ว่างน้อย (`screen recording skipped` ใน log ของ run) หรือ ffmpeg error (`ffmpeg-ui.log`) | แก้ตามสาเหตุ ถ้า ffmpeg error ให้ลองรันคำสั่งใน design §9.4 ด้วยมือในนามของ user ของ robot |
+| วิดีโอหรือหน้าจอสดเป็นสีดำ | หน้าต่าง Remote Desktop ถูกย่อหรือตัดการเชื่อมต่อ | ข้อจำกัดที่รู้ (MANUAL §9.4) ให้ login ที่หน้าเครื่องหรือเปิดหน้าต่าง RDP ค้างไว้ |
+| robot ช้าลงหลังติดตั้งตัวจับภาพ | ffmpeg ใช้ CPU (วัดได้ประมาณ 17% ของ 1 core ที่ 5 fps บนเครื่อง dev) | ปิดตัวจับภาพเพื่อยืนยัน ถ้าใช่ ให้แจ้งเจ้าของโค้ดเพื่อลด `VIDEO_FPS` |
+| ดิสก์เต็มเพราะวิดีโอ | งานล้มเหลวบ่อยและยาว | ลด `ORCH_VIDEO_DAYS` แล้วรีสตาร์ทตัวจับภาพ หรือลบไฟล์เก่าใน `C:\Orch\videos` เอง (Orch หยุดอัดเองเมื่อดิสก์ว่างต่ำกว่า 2,000 MB) |
 
 ## 8. Rollback
 
 | ระดับ | ทำอย่างไร | ผลกระทบ |
 |---|---|---|
 | ปิดเว็บอย่างเดียว | หัวข้อ 4 "ปิดหน้าเว็บทันที" + ปิด Tunnel | ไม่มีผลกับ engine และงาน |
+| ปิดวิดีโอและหน้าจอสด (2B) | `Unregister-ScheduledTask 'Orch Screen (ui)' -Confirm:$false` แล้วลบ `C:\Orch\videos` และ `C:\Orch\screen` ได้ | ไม่มีผลกับ engine, เว็บ และงาน โค้ดรุ่นก่อน 2B เปิด DB v4 ได้ (ตาราง `screen_helper` ถูกมองข้าม) |
 | กลับไปใช้โค้ด Phase 1 | แตก zip รุ่นก่อนแล้ว `setup.bat` ทับ (`Orch Web` ให้ลบเองด้วย `Unregister-ScheduledTask 'Orch Web'`) | `orch.py` รุ่นก่อนยังเปิด DB v3 ได้ คอลัมน์และตารางใหม่ถูกมองข้าม |
 | กลับไปใช้ DB ก่อน migrate | restore จาก backup ที่ทำก่อนอัปเดต (หัวข้อ 6) | ประวัติ run หลังวันที่ backup หายไป |
 
@@ -113,8 +138,11 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/state            # 
 
 - ทุกการเปลี่ยนแปลง (Job สำคัญ, สิทธิ์, ค่า Cloudflare, เวอร์ชันของ Orch) บันทึกใน `docs/changelog.md` ก่อนทำ
 - การเปลี่ยนที่กระทบเครื่องจริง (อัปเดตเวอร์ชัน, เปลี่ยน Access policy, เพิ่ม operator) ต้องให้เจ้าของระบบอนุมัติก่อน
-- อัปเดตเวอร์ชัน: backup → แตก zip ใหม่ → `setup.bat` (ใส่ `-Web` ถ้าใช้หน้าเว็บ) → ทำหัวข้อ 3
-- ทบทวนทุกเดือน: อ่าน log ย้อนหลัง, ตรวจว่า backup ยังรันและ restore ได้, ตรวจรายชื่อ operator และ Access policy, บันทึกผลใน `docs/changelog.md`
+- อัปเดตเวอร์ชัน: backup ก่อน แล้วแตก zip ใหม่ รัน `setup.bat` (ใส่ `-Web` ถ้าใช้หน้าเว็บ) และ `setup-ui.bat` สำหรับคิว `ui` จากนั้นทำหัวข้อ 3
+  (setup จัดการเฉพาะคิวที่สั่ง: `setup-ui.bat` หยุดและเปิด `Orch Screen (ui)` ที่มีอยู่ให้เองแม้ไม่ใส่ `-Screen` แต่ `setup.bat` ของคิว `default` ไม่แตะตัวจับภาพของคิว `ui`)
+- อัปเดต ffmpeg: Orch ไม่อัปเดตให้ ให้ผู้ดูแลอัปเดตเอง (เช่น `winget upgrade Gyan.FFmpeg` ในนามของ user ของ robot) แล้วรีสตาร์ทตัวจับภาพและบันทึกเวอร์ชันในหัวข้อ 2
+- ทบทวนทุกเดือน: อ่าน log ย้อนหลัง, ตรวจว่า backup ยังรันและ restore ได้, ตรวจรายชื่อ operator และ Access policy,
+  ดู `web-user audit` ว่าใครดูหน้าจอสดและวิดีโอบ้าง, ตรวจขนาด `C:\Orch\videos`, บันทึกผลใน `docs/changelog.md`
 
 ## 10. ยังไม่ได้ตรวจ (ต้องทำก่อน GATE B)
 
@@ -122,3 +150,7 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/state            # 
 - [ ] จำลองความล้มเหลวหนึ่งครั้งแล้วเห็นสัญญาณตามหัวข้อ 3 (เช่น kill `Orch Web` แล้วกลับมาเองภายใน 5 นาที และ `Invoke-WebRequest` ได้ 401 อีกครั้ง)
 - [ ] กรอกชื่อเจ้าของ ผู้ติดต่อ และที่เก็บ backup ในหัวข้อ 1 และ 6
 - [ ] ทำตาม MANUAL §9.3 กับบัญชี Cloudflare จริง (UAT)
+- [ ] ติดตั้งตัวจับภาพด้วย `setup-ui.bat -Screen` บนเครื่องจริง บันทึกเวอร์ชันของ ffmpeg ในหัวข้อ 2 และไล่ checklist "Phase 2B" ใน README
+      (ข้อที่ทำแล้วบนเครื่อง dev: วิดีโอของงานที่ล้มเหลว, ไฟล์ที่ถูก kill ยังเปิดได้, ภาพสดไม่ค้างเมื่อเว็บอ่านถี่ ๆ, CPU ประมาณ 17%)
+- [ ] จำลองความล้มเหลวของตัวจับภาพหนึ่งครั้ง (`Stop-ScheduledTask 'Orch Screen (ui)'` ระหว่างงานรัน) แล้วเห็นว่าไม่มี ffmpeg ค้างและ task กลับมาเองภายใน 5 นาที
+- [ ] เจ้าของระบบตัดสินใจข้อที่ค้างใน `docs/security-check.md` หัวข้อ 8
