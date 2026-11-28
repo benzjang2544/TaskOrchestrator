@@ -354,7 +354,10 @@ def serve(bind: str, port: int, no_auth: bool = False) -> int:
     auth = LocalAuth() if no_auth else access_auth_from_env()
     log_path = orch.setup_file_logging("web")
     orch.connect().close()  # create/migrate the DB before the first request
-    srv = make_server(bind, port, auth)
+    try:
+        srv = make_server(bind, port, auth)
+    except OSError as e:  # e.g. the port is taken (another 'Orch Web' already runs)
+        raise orch.OrchError(f"cannot listen on {bind}:{port}: {e}") from None
     host, port = srv.server_address[:2]
     if bind not in ("127.0.0.1", "localhost", "::1"):
         orch.log.warning("web listens on %s: other machines can reach it, not only this one", bind)

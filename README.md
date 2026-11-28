@@ -185,6 +185,17 @@ python orch.py install-startup --queue ui --trigger logon --apply
   (เช่น `"C:\Program Files\Python312\python.exe" C:\jobs\x.py`) หรือใช้งานชนิด `python` ซึ่งใช้ interpreter ตัวเดียวกับ engine เสมอ
 - ยกเลิกด้วย `Unregister-ScheduledTask -TaskName 'Orch Engine (default)' -Confirm:$false`
 
+## หน้าเว็บ (Phase 2 กำลังพัฒนา ยังไม่ผ่าน UAT)
+
+`orch_web.py` เป็นหน้าเว็บสำหรับดูงานและให้ operator สั่งรันหรือยกเลิกงานจากมือถือหรือเบราว์เซอร์ โดยเรียกฟังก์ชันใน `orch.py` เท่านั้นแบบเดียวกับ GUI
+
+- `python orch.py web --no-auth` ดูได้อย่างเดียวที่ `http://127.0.0.1:8765/` บนเครื่องเดียวกัน
+- ใช้จากนอกเครื่อง: ผ่าน Cloudflare Tunnel + Cloudflare Access (Orch ตรวจ token ของ Access เอง) ตั้ง `setx /M ORCH_WEB_TEAM` / `ORCH_WEB_AUD`
+  แล้ว `setup.bat -Web` ซึ่งลงทะเบียน task `Orch Web` ขั้นตอนทีละขั้นอยู่ใน `docs/MANUAL.md` §9.3
+- สิทธิ์: `orch.py web-user operator EMAIL` สั่งรันและยกเลิกได้ คนอื่นที่ผ่าน Access เป็น viewer และสั่งรันได้เฉพาะ Job ที่เปิด `--remote-run`
+- ทุกคำสั่งจากเว็บบันทึกไว้ ดูด้วย `orch.py web-user audit`
+- ปิดหน้าเว็บ: `Disable-ScheduledTask 'Orch Web'; Stop-ScheduledTask 'Orch Web'` engine และงานไม่ได้รับผลกระทบ
+
 ## ข้อจำกัดที่รู้
 
 - **ไม่รองรับ DST**: เวลาทั้งหมดเก็บเป็นเวลาท้องถิ่นแบบ `YYYY-MM-DD HH:MM:SS` ไม่มี timezone (ประเทศไทยไม่มี DST)

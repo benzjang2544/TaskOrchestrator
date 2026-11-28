@@ -43,6 +43,28 @@ class TestInstallStartup(DBTestCase):
             self.assertIn("-Trigger @($trigger, $repeat)", s)
             self.assertIn("-MultipleInstances IgnoreNew", s)  # what makes repeated launches harmless
 
+    def test_web_script(self):
+        s = orch.build_web_startup_script(9000)
+        for must in ("'Orch Web'", "-UserId 'SYSTEM'", "New-ScheduledTaskTrigger -AtStartup",
+                     "-ExecutionTimeLimit ([TimeSpan]::Zero)", "-MultipleInstances IgnoreNew",
+                     "-RepetitionInterval (New-TimeSpan -Minutes 5)", "-Trigger @($trigger, $repeat)",
+                     "web --port 9000"):
+            self.assertIn(must, s)
+        self.assertIn(f'--db "{self.db}"' if " " in self.db else f"--db {self.db}", s)
+        self.assertNotIn("--no-auth", s)  # the task always serves the access (login) mode
+        self.assertNotIn("engine", s.split("$action", 1)[1].split("\n", 1)[0])
+        for bad in (0, 70000):
+            with self.assertRaises(orch.OrchError):
+                orch.build_web_startup_script(bad)
+
+    def test_web_cli(self):
+        out = self.cli("install-startup", "--web", "--port", "8800").stdout
+        self.assertIn("web --port 8800", out)
+        self.assertIn("ORCH_WEB_TEAM", out)
+        self.assertIn("-TaskName 'Orch Web'", out)
+        for bad in (("--web", "--trigger", "logon"), ("--web", "--user", "bob"), ()):
+            self.assertEqual(self.cli("install-startup", *bad, check=False).returncode, 2, bad)
+
     def test_quotes_escaped(self):
         self.assertIn("'Orch Engine (it''s)'", orch.build_startup_script("it's", "boot"))
 
@@ -89,8 +111,9 @@ class TestInstallStartup(DBTestCase):
 
 
 # orch.py verbs each installer script must keep calling (catches a rename in orch.py)
-SETUP_SCRIPTS = {"setup.ps1": ("'init'", "'install-startup'", "'stop-engine'", "'--apply'"),
-                 "uninstall.ps1": ("stop-engine", "Unregister-ScheduledTask", "orch_gui", "Start-Transcript")}
+SETUP_SCRIPTS = {"setup.ps1": ("'init'", "'install-startup'", "'stop-engine'", "'--apply'", "'--web'"),
+                 "uninstall.ps1": ("stop-engine", "Unregister-ScheduledTask", "orch_gui", "Start-Transcript",
+                                   "'Orch Web'")}
 
 
 def _is_admin() -> bool:

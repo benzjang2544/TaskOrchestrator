@@ -60,6 +60,7 @@
 | เครื่องไม่มีอินเทอร์เน็ต | วาง `python-3.12.x-amd64.exe` และ `pyodbc-*-cp312-*-win_amd64.whl` ไว้ข้าง `setup.bat` ก่อนรัน |
 | ถอนการติดตั้ง | ดับเบิลคลิก `C:\Orch\uninstall.bat` (ลบ task **ของทุกคิว**, ไอคอน และ PATH แต่เก็บ `C:\Orch` และ `orch.db` ไว้) ตอนจบจะแสดงคำสั่ง `setup.bat` ของแต่ละคิวไว้ใช้ติดตั้งกลับ เพราะ setup ติดตั้งครั้งละหนึ่งคิว |
 | สร้าง zip ไปติดตั้งเครื่องอื่น | รัน `package.bat` บนเครื่องที่มี git จะได้ `dist\Orch-<วันที่>.zip` |
+| เปิดหน้าเว็บให้ดูและสั่งงานจากนอกเครื่อง | ตั้ง Cloudflare และ `setx /M ORCH_WEB_TEAM/ORCH_WEB_AUD` ก่อน แล้ว `setup.bat -Web` ดู [§9.3](#93-หน้าเว็บจากนอกเครื่อง-cloudflare-tunnel--access) |
 
 **หลังติดตั้งครั้งแรก:** setup ไม่ได้สร้างงาน backup ฐานข้อมูลให้ ต้องสร้างเองครั้งเดียวตาม [§10.6](#106-backup-และ-restore-ฐานข้อมูล)
 (ติดตั้งทับภายหลัง งานนี้ก็ยังอยู่ เพราะ setup ไม่แตะ `orch.db`)
@@ -333,7 +334,7 @@ python orch.py logs 123 --follow              :: ดู log ต่อเนื�
 อัปเดตเองทุก 3 วินาทีตอนที่เปิดแท็บอยู่ และเวลาทั้งหมดเป็นเวลาของเครื่อง
 โหมดนี้สั่งรันหรือยกเลิกไม่ได้ (ปุ่มกดไม่ได้ และ server ตอบ 403)
 ถ้าไม่ใส่ `--no-auth` เว็บต้องได้รับการล็อกอินผ่าน Cloudflare Access (ตั้ง `ORCH_WEB_TEAM` และ `ORCH_WEB_AUD`) แล้วคนที่เป็น operator
-(`orch.py web-user operator EMAIL`) จะสั่งรัน Job ที่เปิด Remote run และยกเลิกงานได้ ขั้นตอนตั้ง Cloudflare ทีละขั้นจะเพิ่มใน slice ถัดไป
+(`orch.py web-user operator EMAIL`) จะสั่งรัน Job ที่เปิด Remote run และยกเลิกงานได้ ขั้นตอนตั้ง Cloudflare ทีละขั้นอยู่ที่ [§9.3](#93-หน้าเว็บจากนอกเครื่อง-cloudflare-tunnel--access)
 
 **ระดับของบรรทัด log:** `OUT` = output ของงาน, `INFO` = เหตุการณ์ปกติ (เริ่ม/จบ), `WARN` = เหตุการณ์ที่ควรดู (timeout, kill, retry, output ยาวเกินแล้วถูกตัด)
 แต่ละรอบเก็บ output ได้สูงสุด 5,000 บรรทัด และ 2,000 ตัวอักษรต่อบรรทัด
@@ -423,6 +424,56 @@ python orch.py engine --queue default       :: หรือ orch_engine.bat defa
   ให้ใส่ path เต็มของโปรแกรม (เช่น `"C:\Program Files\Python312\python.exe" C:\jobs\x.py`) หรือใช้งานชนิด `python` ซึ่งใช้ interpreter ตัวเดียวกับ engine
 - **ยกเลิกการติดตั้ง:** `Unregister-ScheduledTask -TaskName 'Orch Engine (default)' -Confirm:$false` (PowerShell แบบ Administrator)
 - ถ้าย้ายโฟลเดอร์ Orch หรือเปลี่ยนตำแหน่ง DB ต้องสั่ง `install-startup ... --apply` ใหม่ เพราะ task จำ path เดิมไว้
+
+### 9.3 หน้าเว็บจากนอกเครื่อง (Cloudflare Tunnel + Access)
+
+> **Phase 2 ยังไม่ผ่าน UAT:** ขั้นตอนนี้เขียนตามเอกสารของ Cloudflare แต่ยังไม่ได้ลองกับบัญชี Cloudflare จริง
+> ชื่อเมนูในหน้า Cloudflare อาจต่างไปเล็กน้อยตามรุ่นของหน้าเว็บ
+
+หน้าเว็บของ Orch (`orch.py web`) รับเฉพาะ `127.0.0.1` เครื่องไม่ต้องเปิด port ขาเข้า คนนอกเข้าได้ทางเดียวคือผ่าน Cloudflare Tunnel
+และต้องล็อกอินผ่าน Cloudflare Access ก่อนทุกครั้ง Orch ตรวจ token ของ Access เองอีกชั้น
+ใครเข้าเว็บได้กำหนดใน Access policy ส่วนใครสั่งรันหรือยกเลิกได้กำหนดใน Orch (`web-user operator`) คนอื่นที่ผ่าน Access เป็น viewer (ดูอย่างเดียว)
+
+**สิ่งที่ต้องมี:** บัญชี Cloudflare (Zero Trust แบบฟรีใช้ได้ไม่เกิน 50 คน), domain ที่ใช้ DNS ของ Cloudflare และสิทธิ์ Administrator บนเครื่อง Orch
+
+1. **สร้าง Tunnel:** ใน Zero Trust dashboard ไปที่ **Networks → Tunnels → Create a tunnel** เลือก **Cloudflared** ตั้งชื่อ (เช่น `orch-<ชื่อเครื่อง>`)
+   แล้วเลือก Windows หน้าเว็บจะให้คำสั่ง `cloudflared.exe service install <token>`
+2. **ติดตั้ง `cloudflared` บนเครื่อง Orch:** ดาวน์โหลด `cloudflared-windows-amd64.msi` จากหน้าดาวน์โหลดของ Cloudflare แล้วติดตั้ง
+   จากนั้นรันคำสั่งจากขั้น 1 ใน cmd แบบ Administrator **token นี้เป็นความลับ** ห้ามเก็บไว้ในไฟล์ของ Orch, repo หรือ chat
+   (Orch ไม่ได้ติดตั้งหรือดูแล `cloudflared` ให้ มันเป็น Windows service ของตัวเอง)
+3. **Public hostname ของ Tunnel:** ตั้ง subdomain เช่น `orch.example.com` ให้ **Service = HTTP** และ **URL = `127.0.0.1:8765`**
+4. **วิธีล็อกอิน:** ที่ **Settings → Authentication → Login methods** เพิ่ม **Google**, **Microsoft Entra ID** และ/หรือ **One-time PIN**
+   (One-time PIN ส่งรหัสทางอีเมล ใช้ได้กับทุกอีเมลรวมถึง Hotmail/Outlook ส่วนตัว)
+5. **Access application:** ที่ **Access → Applications → Add an application → Self-hosted** ใส่ domain เดียวกับขั้น 3
+   เลือกวิธีล็อกอินจากขั้น 4 แล้วสร้าง policy แบบ **Allow** ที่ระบุอีเมลของคนที่ให้เข้า (หรือ domain อีเมลของบริษัท)
+6. **คัดลอกค่า 2 ค่า** (ไม่ใช่ความลับ):
+   - **Team domain** เช่น `myteam.cloudflareaccess.com` (ดูที่ **Settings → Custom Pages** หรือ URL ของหน้าล็อกอิน)
+   - **Application Audience (AUD) Tag** ของ application ในขั้น 5 (หน้า Overview ของ application)
+7. **ตั้งค่าบนเครื่อง Orch** (cmd แบบ Administrator; ต้องเป็น `/M` เพราะหน้าเว็บรันในนาม SYSTEM):
+   ```cmd
+   setx /M ORCH_WEB_TEAM myteam.cloudflareaccess.com
+   setx /M ORCH_WEB_AUD <AUD tag>
+   cd /d C:\Orch
+   python orch.py web-user operator you@example.com
+   ```
+8. **เปิดงานให้สั่งจากเว็บได้:** ใน GUI ติ๊ก **Remote run** ของ Job ที่ต้องการ หรือ `python orch.py change <job> --remote-run`
+   (Job ที่ไม่ได้ติ๊กไว้สั่งรันจากเว็บไม่ได้ แต่ยกเลิกได้)
+9. **ติดตั้งหน้าเว็บ:** แตก zip ของ Orch แล้วรัน `setup.bat -Web` (port อื่นใช้ `-WebPort 8800` และต้องแก้ URL ในขั้น 3 ให้ตรง)
+   setup จะลงทะเบียน task **Orch Web** (SYSTEM ตอนบูต + เปิดซ้ำทุก 5 นาทีถ้าตาย) แล้วตรวจว่าหน้าเว็บตอบ 401 (= ไม่มี token ถูกปฏิเสธ ซึ่งถูกต้อง)
+10. **ทดสอบ (ต้องทำทุกครั้งหลังตั้งค่า):**
+    - เปิด `https://orch.example.com` ใน **หน้าต่าง Incognito** ต้องเจอหน้าล็อกอินของ Cloudflare ก่อน ถ้าเห็นหน้า Orch ทันทีแปลว่าขั้น 5 ผิด ให้ปิด Tunnel ก่อนแก้
+    - ล็อกอินด้วยอีเมลที่ไม่อยู่ใน policy ต้องเข้าไม่ได้
+    - ล็อกอินด้วยอีเมลของ operator ต้องเห็นชื่อของตัวเองมุมบน และกด **รันเดี๋ยวนี้** ได้ จากนั้น `python orch.py web-user audit` ต้องมีบรรทัดของคำสั่งนั้น
+    - ล็อกอินด้วยอีเมลที่ผ่าน Access แต่ไม่ได้เป็น operator ต้องกดปุ่มไม่ได้
+
+**ถ้ามีปัญหา:** ดู `C:\Orch\logs\web.log` (บันทึก method, path, status และอีเมล ไม่บันทึก token)
+- `401 not signed in: ...` ทุก request: ค่า `ORCH_WEB_AUD` หรือ `ORCH_WEB_TEAM` ไม่ตรงกับ application ในขั้น 5–6
+  (แก้ด้วย `setx /M` แล้ว `Stop-ScheduledTask 'Orch Web'; Start-ScheduledTask 'Orch Web'` เพื่อให้อ่านค่าใหม่)
+- `503 cannot fetch Cloudflare Access signing keys`: เครื่องออกอินเทอร์เน็ตไป `https://<team>/cdn-cgi/access/certs` ไม่ได้ (proxy/firewall)
+- หน้าเว็บไม่ขึ้นเลย: ดูว่า task **Orch Web** ทำงานอยู่ และ `cloudflared` service เป็น Running
+
+**ปิดหน้าเว็บ:** `Disable-ScheduledTask 'Orch Web'; Stop-ScheduledTask 'Orch Web'` (PowerShell แบบ Administrator) และปิด Tunnel หรือ Access application
+ใน Cloudflare engine และงานทั้งหมดทำงานต่อตามปกติ ส่วน `uninstall.bat` ลบ task **Orch Web** ให้ด้วย
 
 ## 10. การตั้งค่าระบบ
 
@@ -676,6 +727,7 @@ prune [--days N]                        ล้างประวัติ (ค�
 engine [--queue Q] [--poll 1.0]         รัน engine ของคิว
 stop-engine [--queue Q] [--wait SEC]    หยุด engine ของคิวอย่างปลอดภัย (งานที่รันอยู่กลับเป็น Pending)
 install-startup --queue Q --trigger boot|logon [--user U] [--apply]
+install-startup --web [--port 8765] [--apply]   ลงทะเบียน task 'Orch Web' (SYSTEM ตอนบูต)
 web-user list | operator EMAIL | viewer EMAIL | remove EMAIL   สิทธิ์ของผู้ใช้เว็บ (ไม่อยู่ในรายชื่อ = viewer)
 web-user audit [--limit N]              ดูว่าใครสั่งอะไรจากเว็บ
 web [--no-auth] [--port 8765] [--bind 127.0.0.1]   เปิดหน้าเว็บ (ต้องตั้ง ORCH_WEB_TEAM + ORCH_WEB_AUD หรือใส่ --no-auth = ดูอย่างเดียว)

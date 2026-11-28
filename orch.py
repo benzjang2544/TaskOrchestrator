@@ -1753,6 +1753,7 @@ def startup_task_name(queue: str) -> str:
 
 
 ENGINE_RELAUNCH_MIN = 5
+WEB_TASK_NAME = "Orch Web"
 
 
 def build_startup_script(queue: str, trigger: str, user: str | None = None) -> str:
@@ -1765,10 +1766,28 @@ def build_startup_script(queue: str, trigger: str, user: str | None = None) -> s
     """
     if trigger not in ("boot", "logon"):
         raise OrchError("--trigger must be boot or logon")
-    args = subprocess.list2cmdline([ORCH_FILE, "--db", db_path(), "engine", "--queue", queue])
+    return _task_script(f"start the engine of queue {queue!r} at {trigger}", startup_task_name(queue),
+                        ["engine", "--queue", queue], trigger, user)
+
+
+def build_web_startup_script(port: int) -> str:
+    """PowerShell that registers the 'Orch Web' task: `orch.py web --port N` as SYSTEM at boot.
+
+    Same settings as an engine task (no time limit, relaunch every ENGINE_RELAUNCH_MIN minutes); a second
+    copy cannot start because IgnoreNew skips it and the port is taken. No --no-auth: the task serves the
+    access mode, so it needs ORCH_WEB_TEAM / ORCH_WEB_AUD set machine-wide (setx /M) or it exits at once.
+    """
+    if not 1 <= port <= 65535:
+        raise OrchError("--port must be 1-65535")
+    return _task_script(f"start the web page on 127.0.0.1:{port} at boot", WEB_TASK_NAME,
+                        ["web", "--port", str(port)], "boot")
+
+
+def _task_script(title: str, task_name: str, orch_args: list[str], trigger: str, user: str | None = None) -> str:
+    args = subprocess.list2cmdline([ORCH_FILE, "--db", db_path(), *orch_args])
     lines = [
-        f"# Orch: start the engine of queue {queue!r} at {trigger}",
-        f"$taskName = {_ps_quote(startup_task_name(queue))}",
+        f"# Orch: {title}",
+        f"$taskName = {_ps_quote(task_name)}",
         f"$action = New-ScheduledTaskAction -Execute {_ps_quote(engine_executable())} "
         f"-Argument {_ps_quote(args)} -WorkingDirectory {_ps_quote(os.path.dirname(ORCH_FILE))}",
         "$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 "
@@ -1806,14 +1825,22 @@ def build_startup_script(queue: str, trigger: str, user: str | None = None) -> s
 
 
 def cmd_install_startup(args) -> int:
-    script = build_startup_script(args.queue, args.trigger, args.user)
+    if args.web:
+        if args.user or args.trigger not in (None, "boot"):
+            raise OrchError("--web always runs as SYSTEM at boot: --trigger logon and --user do not apply")
+        script, task_name = build_web_startup_script(args.port), WEB_TASK_NAME
+    elif not args.trigger:
+        raise OrchError("--trigger boot|logon is required (or --web for the web page)")
+    else:
+        script, task_name = build_startup_script(args.queue, args.trigger, args.user), startup_task_name(args.queue)
     if not args.apply:
         print("# Review, then run in an elevated PowerShell — or re-run with --apply")
         print(script)
-        if args.trigger == "boot":
+        if args.web:
+            print("# NOTE: needs ORCH_WEB_TEAM and ORCH_WEB_AUD set with setx /M first (docs/MANUAL.md).")
+        elif args.trigger == "boot":
             print("# NOTE: boot tasks run without a user session: never use them for UI automation queues.")
-        print(f"# Remove later with: Unregister-ScheduledTask -TaskName {_ps_quote(startup_task_name(args.queue))}"
-              " -Confirm:$false")
+        print(f"# Remove later with: Unregister-ScheduledTask -TaskName {_ps_quote(task_name)} -Confirm:$false")
         return 0
     if not IS_WIN:
         raise OrchError("--apply is only supported on Windows")
@@ -1827,7 +1854,7 @@ def cmd_install_startup(args) -> int:
         os.unlink(path)
     if r.returncode != 0:
         raise OrchError("Register-ScheduledTask failed (run from an elevated/Administrator prompt?)")
-    print(f"registered task {startup_task_name(args.queue)!r}")
+    print(f"registered task {task_name!r}")
     return 0
 
 
@@ -2196,9 +2223,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-auth", action="store_true", help="no login: view only, every POST is refused (403)")
     sp.set_defaults(func=cmd_web)
 
-    sp = sub.add_parser("install-startup", help="register the engine with Windows Task Scheduler (prints by default)")
+    sp = sub.add_parser("install-startup",
+                        help="register the engine (or --web: the web page) with Windows Task Scheduler (prints by default)")
     sp.add_argument("--queue", default="default")
-    sp.add_argument("--trigger", required=True, choices=("boot", "logon"))
+    sp.add_argument("--trigger", choices=("boot", "logon"), help="required for an engine")
+    sp.add_argument("--web", action="store_true", help="register 'Orch Web' (SYSTEM, at boot) instead of an engine")
+    sp.add_argument("--port", type=int, default=8765, help="--web: port of the web page")
     sp.add_argument("--user", help="boot: run as this account (asks password); logon: whose logon")
     sp.add_argument("--apply", action="store_true", help="actually register (needs Administrator)")
     sp.set_defaults(func=cmd_install_startup)

@@ -9,6 +9,9 @@
   5. orch.py init (creates the DB or migrates an existing one)
   6. orch.py install-startup --apply, start the task, wait for the engine
   7. GUI shortcuts (all-users Desktop + Start menu) and -InstallDir on the machine PATH
+  -Web also registers the web page ('Orch Web': orch.py install-startup --web --apply, SYSTEM at boot) and
+  checks it answers. It needs ORCH_WEB_TEAM and ORCH_WEB_AUD set machine-wide first (setx /M, docs\MANUAL.md).
+  An existing 'Orch Web' task is stopped during an update and started again afterwards, with or without -Web.
 
   Step 4 also locks down -InstallDir: the engine runs orch.py and the jobs in orch.db as SYSTEM, so anyone who can
   write there can run code as SYSTEM. Only SYSTEM, Administrators, the account running setup and -AllowUser may write;
@@ -21,6 +24,7 @@
   Example: setup.bat -Queue ui -Trigger logon                  (task for the user signed in now)
            setup.bat -Queue ui -Trigger logon -User DOMAIN\rpa
            setup.bat -AllowUser DOMAIN\opsuser   (that account effectively gets admin rights on this machine)
+           setup.bat -Web [-WebPort 8765]        (web page behind Cloudflare Tunnel + Access)
 #>
 param(
     [string]$InstallDir = 'C:\Orch',
@@ -28,7 +32,9 @@ param(
     [ValidateSet('boot', 'logon')][string]$Trigger = 'boot',
     [string]$User = '',
     [string]$ShortcutName = 'Orch',
-    [string[]]$AllowUser = @()
+    [string[]]$AllowUser = @(),
+    [switch]$Web,
+    [ValidateRange(1, 65535)][int]$WebPort = 8765
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,9 +43,11 @@ $Src = $PSScriptRoot.TrimEnd('\')
 $OrchPy = Join-Path $InstallDir 'orch.py'
 $Db = Join-Path $InstallDir 'orch.db'
 $TaskName = "Orch Engine ($Queue)"
+$WebTask = 'Orch Web'
 $EnvKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
 $script:Step = 'เริ่มต้น'
 $script:DisabledTask = $false
+$script:DisabledWeb = $false
 
 function Step([string]$Text) {
     $script:Step = $Text
@@ -177,6 +185,19 @@ try {
         throw '-User ใช้กับ -Trigger logon เท่านั้น (engine แบบ boot รันในนาม SYSTEM)'
     }
 
+    if ($Web) {
+        Step 'ตรวจค่า Cloudflare Access ของหน้าเว็บ'
+        # 'Orch Web' runs as SYSTEM, so only machine-wide values count (setx /M), not this user's
+        $team = (Get-Item $EnvKey).GetValue('ORCH_WEB_TEAM', '')
+        $aud = (Get-Item $EnvKey).GetValue('ORCH_WEB_AUD', '')
+        if (-not $team -or -not $aud) {
+            throw ('ยังไม่ได้ตั้ง ORCH_WEB_TEAM / ORCH_WEB_AUD ของเครื่อง: ใน cmd แบบ Administrator สั่ง ' +
+                'setx /M ORCH_WEB_TEAM <ทีม>.cloudflareaccess.com และ setx /M ORCH_WEB_AUD <AUD tag> แล้วรัน setup ใหม่ ' +
+                '(ขั้นตอนอยู่ใน docs\MANUAL.md)')
+        }
+        Ok "ทีม $team"
+    }
+
 
     Step 'ตรวจหา Python 3.10 ขึ้นไปแบบติดตั้งให้ทุกคน (all users)'
     $found = Find-Python
@@ -248,6 +269,15 @@ try {
         else { Ok 'ไม่มี engine เดิมทำงานอยู่' }
     }
 
+    $hadWeb = [bool](Get-ScheduledTask -TaskName $WebTask -ErrorAction SilentlyContinue)
+    if ($hadWeb) {
+        Step 'หยุดหน้าเว็บเดิมเพื่ออัปเดต'
+        Disable-ScheduledTask -TaskName $WebTask | Out-Null  # the 5-minute trigger must not relaunch it mid-copy
+        $script:DisabledWeb = $true
+        Stop-ScheduledTask -TaskName $WebTask -ErrorAction SilentlyContinue
+        Ok "หยุด '$WebTask' แล้ว"
+    }
+
     Step "คัดลอกไฟล์ไปที่ $InstallDir"
     if ($Src -ieq $InstallDir) {
         Ok 'รันจากโฟลเดอร์ติดตั้งอยู่แล้ว ไม่ต้องคัดลอก'
@@ -317,6 +347,41 @@ try {
     }
     else { Warn "engine ยังไม่เริ่มภายใน 30 วินาที ดู $InstallDir\logs\engine-$Queue.log" }
 
+    $webState = 'ไม่ได้ติดตั้ง'
+    if ($Web) {
+        Step "ลงทะเบียนหน้าเว็บกับ Task Scheduler ('$WebTask', port $WebPort)"
+        Invoke-Exe $script:Py @($OrchPy, '--db', $Db, 'install-startup', '--web', '--port', "$WebPort", '--apply') | Out-Null
+        $script:DisabledWeb = $false  # re-registered with -Force: enabled again
+    } elseif ($hadWeb) {
+        Step "เปิดหน้าเว็บเดิมกลับ ('$WebTask')"
+        Enable-ScheduledTask -TaskName $WebTask | Out-Null
+        $script:DisabledWeb = $false
+    }
+    if ($Web -or $hadWeb) {
+        Start-ScheduledTask -TaskName $WebTask
+        # Up = it answers 401: the access mode refuses a request without a Cloudflare Access token, as it should
+        $webOk = $false
+        $port = $WebPort
+        if (-not $Web -and (Get-ScheduledTask -TaskName $WebTask).Actions[0].Arguments -match '--port (\d+)') {
+            $port = [int]$Matches[1]  # keep checking the port the existing task was registered with
+        }
+        for ($i = 0; $i -lt 15 -and -not $webOk; $i++) {
+            Start-Sleep -Seconds 1
+            try {
+                Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "http://127.0.0.1:$port/api/state" | Out-Null
+                $webOk = $true  # 200 without a token would mean the web is not checking logins
+                Warn 'หน้าเว็บตอบโดยไม่ต้องล็อกอิน: ตรวจว่า task ไม่ได้รันด้วย --no-auth'
+            } catch [System.Net.WebException] {
+                if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 401) { $webOk = $true }
+            }
+        }
+        if ($webOk) { $webState = "ทำงานอยู่ที่ http://127.0.0.1:$port/ (task '$WebTask')"; Ok $webState }
+        else {
+            $webState = "ยังไม่ตอบ (task '$WebTask')"
+            Warn "หน้าเว็บยังไม่ตอบภายใน 15 วินาที ดู $InstallDir\logs\web.log"
+        }
+    }
+
     Step 'สร้าง shortcut ของ GUI'
     $ws = New-Object -ComObject WScript.Shell
     foreach ($dir in @([Environment]::GetFolderPath('CommonDesktopDirectory'), [Environment]::GetFolderPath('CommonPrograms'))) {
@@ -344,6 +409,7 @@ try {
     Write-Host "  Python         : $($found.Version)  ($script:Py)"
     Write-Host "  pyodbc         : $(if ($pyodbcOk) { 'พร้อมใช้' } else { 'ไม่มี (งาน sql กับ SQL Server ใช้ไม่ได้)' })"
     Write-Host "  engine         : $(if ($engineOk) { 'ทำงานอยู่' } else { 'ยังไม่ทำงาน' })  (task '$TaskName'$(if ($EngineUser) { ", รันในนาม $EngineUser" }))"
+    Write-Host "  หน้าเว็บ       : $webState"
     Write-Host "  GUI            : ไอคอน '$ShortcutName' บน Desktop หรือใน Start menu"
     Write-Host '  CLI            : เปิดหน้าต่าง cmd/PowerShell ใหม่แล้วพิมพ์  orch query'
     Write-Host "  log การติดตั้ง : $LogFile"
@@ -357,6 +423,11 @@ try {
         Enable-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
         Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Warn 'เปิด engine เดิมกลับแล้ว'
+    }
+    if ($script:DisabledWeb) {
+        Enable-ScheduledTask -TaskName $WebTask -ErrorAction SilentlyContinue | Out-Null
+        Start-ScheduledTask -TaskName $WebTask -ErrorAction SilentlyContinue
+        Warn 'เปิดหน้าเว็บเดิมกลับแล้ว'
     }
     Write-Host "  ดูรายละเอียดใน $LogFile"
     $rc = 1

@@ -415,6 +415,12 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 
 ต้องใช้ `Register-ScheduledTask` เพราะ task ที่สร้างด้วย `schtasks` ถูกตั้ง *Stop the task if it runs longer than 72 hours* ไว้เป็นค่าเริ่มต้น
 
+`install-startup --web [--port N]` ใช้ `build_web_startup_script(port)` ซึ่งสร้างสคริปต์ด้วยส่วนเดียวกัน (`_task_script`) ได้ task `Orch Web`
+ที่รัน `orch.py --db <db> web --port N` ในนาม SYSTEM ตอนบูต + trigger ทำซ้ำทุก 5 นาทีเหมือน engine
+ไม่มี `--no-auth` จึงต้องตั้ง `ORCH_WEB_TEAM`/`ORCH_WEB_AUD` ระดับเครื่องไว้ก่อน ไม่อย่างนั้นเว็บ exit 2 ทันที
+ตัวที่สองเริ่มไม่ได้เพราะ `IgnoreNew` และ port ถูกใช้อยู่ (`serve` แปลง `OSError` ตอน bind เป็น `OrchError`)
+`--web` ใช้กับ `--trigger logon` หรือ `--user` ไม่ได้ (exit 2) และ engine ยังต้องใส่ `--trigger` เสมอ
+
 ### ตัวติดตั้ง (`setup.bat` → `setup.ps1`)
 
 `setup.bat` ตรวจสิทธิ์ด้วย `fltmc` ถ้ายังไม่ใช่ Administrator จะเรียกตัวเองใหม่ด้วย `Start-Process -Verb RunAs`
@@ -447,10 +453,17 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 8. เพิ่มโฟลเดอร์ติดตั้งและโฟลเดอร์ Python ลง machine PATH โดยเขียน registry ตรง ๆ แบบ `REG_EXPAND_SZ` ที่ยังไม่ขยาย `%VAR%`
    (`setx` ตัด PATH ที่ยาวเกิน 1024 ตัวอักษร) แล้วส่ง `WM_SETTINGCHANGE`
 
-ทุกขั้นถูกบันทึกด้วย `Start-Transcript` ลง `<dir>\logs\setup-<เวลา>.log` ส่วน output ของโปรแกรมภายนอกส่งผ่าน pipeline เพื่อให้ถูกบันทึกด้วย
-ถ้าล้มระหว่างอัปเดต จะ enable และ start task เดิมกลับให้
+**หน้าเว็บ (`-Web`, `-WebPort`)**
+- ตรวจ `ORCH_WEB_TEAM`/`ORCH_WEB_AUD` ใน registry ระดับเครื่อง (`HKLM\...\Session Manager\Environment`) ก่อนแก้อะไร ถ้าไม่มีจะหยุดพร้อมบอกคำสั่ง `setx /M`
+- ถ้ามี task `Orch Web` อยู่แล้ว (จะใส่ `-Web` หรือไม่ก็ตาม) จะ `Disable` + `Stop` ก่อนคัดลอกไฟล์ แล้วเปิดกลับหลังติดตั้ง เพื่อให้รันโค้ดใหม่
+- `-Web` เรียก `install-startup --web --port <WebPort> --apply` แล้ว `Start-ScheduledTask` และรอไม่เกิน 15 วินาทีจน
+  `http://127.0.0.1:<port>/api/state` ตอบ **401** (โหมด access ปฏิเสธ request ที่ไม่มี token แปลว่าทำงานและตรวจการล็อกอินอยู่)
+  ถ้าได้ 200 จะเตือน เพราะแปลว่าไม่ได้ตรวจการล็อกอิน การอัปเดตที่ไม่ใส่ `-Web` ใช้ port จาก argument ของ task เดิม
 
-`uninstall.ps1` จัดการเฉพาะ task (`Orch Engine (*)`) และ shortcut ที่อ้างถึงโฟลเดอร์ของตัวเองเท่านั้น จึงไม่กระทบ Orch ที่ติดตั้งไว้ที่อื่น
+ทุกขั้นถูกบันทึกด้วย `Start-Transcript` ลง `<dir>\logs\setup-<เวลา>.log` ส่วน output ของโปรแกรมภายนอกส่งผ่าน pipeline เพื่อให้ถูกบันทึกด้วย
+ถ้าล้มระหว่างอัปเดต จะ enable และ start task เดิมกลับให้ (ทั้ง engine และ `Orch Web`)
+
+`uninstall.ps1` จัดการเฉพาะ task (`Orch Engine (*)` และ `Orch Web`) และ shortcut ที่อ้างถึงโฟลเดอร์ของตัวเองเท่านั้น จึงไม่กระทบ Orch ที่ติดตั้งไว้ที่อื่น
 มันจะหยุด engine แบบปลอดภัย, ลบ task, ไอคอน (ทุกชื่อที่เปิด `orch_gui.py` ของโฟลเดอร์นั้น) และ PATH ของโฟลเดอร์นั้น
 แต่ไม่ลบโฟลเดอร์และ `orch.db` โดยบันทึก log ไว้ที่ `<dir>\logs\uninstall-<เวลา>.log`
 (ไม่เอาโฟลเดอร์ Python ออกจาก PATH เพราะโปรแกรมอื่นอาจใช้)

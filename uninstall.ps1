@@ -81,6 +81,16 @@ try {
         Ok "ลบ '$($t.TaskName)' แล้ว"
     }
 
+    # The web page holds no runs, so it is simply stopped (no graceful stop step)
+    foreach ($t in @(Get-ScheduledTask -TaskName 'Orch Web' -ErrorAction SilentlyContinue |
+            Where-Object { Refers-ToInstall $_.Actions[0].Arguments })) {
+        Disable-ScheduledTask -TaskName $t.TaskName | Out-Null
+        Stop-ScheduledTask -TaskName $t.TaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $t.TaskName -Confirm:$false
+        $reinstall += 'setup.bat -Web   (หน้าเว็บ: ต้องตั้ง ORCH_WEB_TEAM / ORCH_WEB_AUD ไว้แล้ว)'
+        Ok "ลบ '$($t.TaskName)' แล้ว"
+    }
+
     Write-Host ''
     Write-Host '==> ลบ shortcut' -ForegroundColor Cyan
     $ws = New-Object -ComObject WScript.Shell
