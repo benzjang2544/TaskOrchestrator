@@ -1,10 +1,11 @@
-"""Phase 2B slice B1: schema v4, screen helper lock/heartbeat, ffmpeg lookup, session 0, WinJob kill_on_close."""
+"""Phase 2B: B1 schema v4, screen helper lock/heartbeat, ffmpeg lookup, session 0, WinJob kill_on_close;
+B2 recording of failed runs (F4) with a fake ffmpeg."""
 import os
 import subprocess
 import time
 import unittest
 
-from helpers import DBTestCase, ORCH_PY, PY, ROOT, wait_until
+from helpers import DBTestCase, ORCH_PY, PY, ROOT, py_cmd, wait_until
 
 import orch
 
@@ -162,6 +163,283 @@ class TestWinJobKillOnClose(unittest.TestCase):
         child = self._owner_and_child(False)
         time.sleep(1)
         self.assertTrue(orch.pid_alive(child))
+
+
+# Stands in for ffmpeg.exe: writes the output file (last argument), notes its pid and argv in
+# $FAKE_FFMPEG_STATE, and ends on 'q' from stdin (like ffmpeg) or when -t runs out.
+FAKE_FFMPEG = r"""
+import os, sys, threading, time
+args = sys.argv[1:]
+out = args[-1]
+state = os.path.join(os.environ["FAKE_FFMPEG_STATE"], os.path.basename(out))
+with open(state + ".args", "w") as f:
+    f.write("\n".join(args))
+with open(out, "wb") as f:
+    f.write(b"fake mp4")
+with open(state + ".pid", "w") as f:
+    f.write(str(os.getpid()))
+
+def on_stdin():
+    if sys.stdin.buffer.read(1) == b"q":
+        open(state + ".quit", "w").close()
+        os._exit(0)
+threading.Thread(target=on_stdin, daemon=True).start()
+time.sleep(float(args[args.index("-t") + 1]))
+"""
+
+
+class VideoCase(DBTestCase):
+    """Fake ffmpeg (Windows: a .bat running FAKE_FFMPEG) + a job on queue 'ui'."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = os.path.join(self.tmp, "fake-state")
+        os.makedirs(self.state)
+        script = os.path.join(self.tmp, "fake_ffmpeg.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(FAKE_FFMPEG)
+        self.ffmpeg = os.path.join(self.tmp, "ffmpeg.bat")
+        with open(self.ffmpeg, "w", encoding="ascii") as f:
+            f.write(f'@"{PY}" "{script}" %*\r\n')
+        self._old_state = os.environ.get("FAKE_FFMPEG_STATE")
+        os.environ["FAKE_FFMPEG_STATE"] = self.state
+        self.videos = orch.videos_dir()
+        orch.create_job(self.con, "robot", "command", {"command": "x"}, queue="ui", max_retry=1, timeout_sec=600)
+
+    def tearDown(self):
+        for name in os.listdir(self.state):  # no fake ffmpeg may outlive a test
+            if name.endswith(".pid"):
+                with open(os.path.join(self.state, name)) as f:
+                    pid = int(f.read())
+                if orch.pid_alive(pid):
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+        if self._old_state is None:
+            os.environ.pop("FAKE_FFMPEG_STATE", None)
+        else:
+            os.environ["FAKE_FFMPEG_STATE"] = self._old_state
+        super().tearDown()
+
+    def running_run(self) -> int:
+        """A run of 'robot' claimed as Running (what an engine does), without an engine."""
+        rid, _ = orch.enqueue(self.con, "robot")
+        self.assertEqual(orch.claim_next(self.con, "ui")["id"], rid)
+        return rid
+
+    def fake(self, rid, n=1, ext=".pid"):
+        return os.path.join(self.state, f"run-{rid}-{n}.rec.mp4{ext}")
+
+    def fake_pid(self, rid, n=1) -> int:
+        path = wait_until(lambda: os.path.exists(self.fake(rid, n)) and self.fake(rid, n), timeout=15)
+        with open(path) as f:
+            return int(f.read())
+
+    def videos_of(self, rid) -> list[str]:
+        return [os.path.basename(p) for r, _n, _rec, p in orch.video_files() if r == rid]
+
+    def log_lines(self, rid) -> list[str]:
+        return [l["message"] for l in orch.get_logs(self.con, rid)]
+
+
+class TestVideoFiles(VideoCase):
+    """settle/expire on files alone (no ffmpeg), any OS."""
+
+    def _file(self, name, age_days=0.0):
+        os.makedirs(self.videos, exist_ok=True)
+        path = os.path.join(self.videos, name)
+        with open(path, "wb") as f:
+            f.write(b"x")
+        t = time.time() - age_days * 86400
+        os.utime(path, (t, t))
+        return path
+
+    def test_command_and_length(self):
+        cmd = orch.video_command("ffmpeg.exe", r"C:\v\run-1-1.rec.mp4", orch.video_seconds(600))
+        self.assertEqual(cmd[0], "ffmpeg.exe")
+        self.assertEqual(cmd[-1], r"C:\v\run-1-1.rec.mp4")
+        for a, b in (("-f", "gdigrab"), ("-i", "desktop"), ("-t", "660"), ("-framerate", "5"),
+                     ("-movflags", "+frag_keyframe+empty_moov"), ("-pix_fmt", "yuv420p")):
+            self.assertEqual(cmd[cmd.index(a) + 1], b)
+        self.assertEqual(orch.video_seconds(0), orch.VIDEO_NO_TIMEOUT_SEC + 60)  # timeout 0 = unlimited: capped
+        self.assertEqual(orch.video_seconds(None), orch.VIDEO_NO_TIMEOUT_SEC + 60)
+
+    def test_video_days(self):
+        self.addCleanup(os.environ.pop, "ORCH_VIDEO_DAYS", None)
+        os.environ.pop("ORCH_VIDEO_DAYS", None)
+        self.assertEqual(orch.video_days(), 7)
+        os.environ["ORCH_VIDEO_DAYS"] = "30"
+        self.assertEqual(orch.video_days(), 30)
+        for bad in ("0", "-1", "7d", "1.5"):
+            os.environ["ORCH_VIDEO_DAYS"] = bad
+            with self.assertRaisesRegex(orch.OrchError, "ORCH_VIDEO_DAYS"):
+                orch.video_days()
+
+    def test_settle_keeps_failed_and_dead_only(self):
+        def run(queue, status):
+            return self.con.execute("INSERT INTO job_run(job_id, job_name, queue, status) VALUES(1, 'robot', ?, ?)",
+                                    (queue, status)).lastrowid
+        rids = {}
+        for status in ("Failed", "Dead", "Succeeded", "Cancelled", "Skipped", "Pending", "Running"):
+            rids[status] = run("ui", status)
+            self._file(f"run-{rids[status]}-1.rec.mp4")
+        other = run("q2", "Succeeded")
+        self._file(f"run-{other}-1.rec.mp4")  # another queue's helper decides this one
+        self._file("run-999-1.rec.mp4")  # run pruned
+        self._file("notes.txt")
+        orch.settle_videos(self.con, "ui")
+        self.assertEqual(self.videos_of(rids["Failed"]), [f"run-{rids['Failed']}-1.mp4"])
+        self.assertEqual(self.videos_of(rids["Dead"]), [f"run-{rids['Dead']}-1.mp4"])
+        for status in ("Succeeded", "Cancelled", "Skipped", "Pending"):
+            self.assertEqual(self.videos_of(rids[status]), [], status)
+        self.assertEqual(self.videos_of(rids["Running"]), [f"run-{rids['Running']}-1.rec.mp4"])
+        self.assertEqual(self.videos_of(other), [f"run-{other}-1.rec.mp4"])
+        self.assertEqual(self.videos_of(999), [])
+        self.assertTrue(os.path.exists(os.path.join(self.videos, "notes.txt")))
+        self.assertIn(f"screen recording kept: run-{rids['Dead']}-1.mp4", self.log_lines(rids["Dead"]))
+        orch.settle_videos(self.con, "ui")  # idempotent: kept files are not logged again
+        self.assertEqual(sum("screen recording kept" in m for m in self.log_lines(rids["Dead"])), 1)
+
+    def test_expire_by_age_and_pruned_run(self):
+        rid = self.running_run()
+        self.con.execute("UPDATE job_run SET status='Dead' WHERE id=?", (rid,))
+        old = self._file(f"run-{rid}-1.mp4", age_days=8)
+        fresh = self._file(f"run-{rid}-2.mp4", age_days=6)
+        orphan = self._file("run-999-1.mp4")
+        recording = self._file(f"run-{rid}-3.rec.mp4", age_days=30)  # undecided: settle_videos owns it
+        self.assertEqual(orch.expire_videos(self.con, 7), 2)
+        self.assertEqual([os.path.exists(p) for p in (old, fresh, orphan, recording)], [False, True, False, True])
+        self.assertEqual(orch.expire_videos(self.con, 7), 0)
+
+    def test_parts_sort_numerically(self):
+        for n in (10, 2, 1):
+            self._file(f"run-5-{n}.mp4")
+        self.assertEqual([n for _r, n, _rec, _p in orch.video_files()], [1, 2, 10])
+
+
+@unittest.skipUnless(WIN, "screen recording is Windows only")
+class TestScreenRecorder(VideoCase):
+    """ScreenRecorder.tick() driven in-process; run statuses changed with the engine's own functions."""
+
+    def recorder(self):
+        rec = orch.ScreenRecorder(self.con, "ui", self.ffmpeg)
+        self.addCleanup(rec.stop)
+        return rec
+
+    def test_keeps_only_failed_and_dead(self):
+        rec = self.recorder()
+        endings = {
+            "Failed": lambda rid: orch.finalize(self.con, rid, "exited", 1),  # attempt 1 of max_retry 1: retried
+            "Dead": lambda rid: orch.finalize(self.con, rid, "timeout", None, "timeout after 600s"),
+            "Succeeded": lambda rid: orch.finalize(self.con, rid, "exited", 0),
+            "Cancelled": lambda rid: orch.finalize(self.con, rid, "cancelled"),
+            "Pending": lambda rid: orch.requeue(self.con, rid, "engine shut down while running"),
+        }
+        for expected, end in endings.items():
+            with self.subTest(expected):
+                if expected == "Dead":
+                    self.con.execute("UPDATE job_def SET max_retry=0")
+                rid = self.running_run()
+                rec.tick()
+                pid = self.fake_pid(rid)
+                self.assertEqual(self.videos_of(rid), [f"run-{rid}-1.rec.mp4"])
+                with open(self.fake(rid, ext=".args")) as f:
+                    self.assertIn("660", f.read().split("\n"))  # -t = timeout 600 + 60
+                end(rid)
+                self.assertEqual(orch.get_run(self.con, rid)["status"], expected)
+                rec.tick()
+                self.assertTrue(os.path.exists(self.fake(rid, ext=".quit")), "stopped with 'q', not killed")
+                wait_until(lambda: not orch.pid_alive(pid))
+                kept = expected in ("Failed", "Dead")
+                self.assertEqual(self.videos_of(rid), [f"run-{rid}-1.mp4"] if kept else [])
+                self.assertEqual(any("screen recording kept" in m for m in self.log_lines(rid)), kept)
+                for r in orch.list_runs(self.con, status="Pending"):  # the retry of 'Failed', requeued runs
+                    orch.cancel_run(self.con, r["id"])
+
+    def test_restarted_helper_records_a_new_part(self):
+        rid = self.running_run()
+        first = self.recorder()
+        first.tick()
+        self.fake_pid(rid, 1)
+        first.stop()  # helper stopped while the run goes on: the part stays undecided
+        self.assertEqual(self.videos_of(rid), [f"run-{rid}-1.rec.mp4"])
+        second = self.recorder()
+        second.tick()
+        self.fake_pid(rid, 2)
+        orch.finalize(self.con, rid, "exited", 1)
+        second.tick()
+        self.assertEqual(self.videos_of(rid), [f"run-{rid}-1.mp4", f"run-{rid}-2.mp4"])
+        self.assertEqual(sum("screen recording kept" in m for m in self.log_lines(rid)), 2)
+
+    def test_low_disk_skips_with_one_warning(self):
+        self.addCleanup(setattr, orch, "VIDEO_MIN_FREE_MB", orch.VIDEO_MIN_FREE_MB)
+        orch.VIDEO_MIN_FREE_MB = 10 ** 12
+        rid = self.running_run()
+        rec = self.recorder()
+        rec.tick()
+        rec.tick()
+        self.assertIsNone(rec.proc)
+        self.assertEqual(self.videos_of(rid), [])
+        self.assertEqual(sum("screen recording skipped" in m for m in self.log_lines(rid)), 1)
+
+    def test_failing_ffmpeg_is_not_restarted(self):
+        starts = os.path.join(self.state, "starts.txt")
+        self.ffmpeg = os.path.join(self.tmp, "broken_ffmpeg.bat")  # e.g. gdigrab cannot open the desktop
+        with open(self.ffmpeg, "w", encoding="ascii") as f:
+            f.write(f'@echo start>>"{starts}"\r\n@exit /b 1\r\n')
+        rid = self.running_run()
+        rec = self.recorder()
+        rec.tick()
+        wait_until(lambda: rec.proc.poll() is not None)
+        for _ in range(3):
+            rec.tick()
+        self.assertIsNone(rec.proc)
+        with open(starts) as f:
+            self.assertEqual(f.read().split(), ["start"])  # once per run, not every tick
+        orch.finalize(self.con, rid, "exited", 1)
+        rec.tick()
+        self.assertEqual(self.videos_of(rid), [])
+
+
+@unittest.skipUnless(WIN, "screen recording is Windows only")
+class TestScreenHelperProcess(VideoCase):
+    """`orch.py screen` as a real process: ffmpeg dies with it; with a real engine a Dead run keeps its video."""
+
+    def start_helper(self):
+        env = dict(os.environ, ORCH_DB=self.db, ORCH_FFMPEG=self.ffmpeg, PYTHONIOENCODING="utf-8")
+        p = subprocess.Popen([PY, ORCH_PY, "screen", "--queue", "ui", "--poll", "0.2"], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        self._engines.append(p)
+        return p
+
+    def test_ffmpeg_dies_with_a_killed_helper_and_the_next_helper_decides(self):
+        rid = self.running_run()
+        helper = self.start_helper()
+        pid = self.fake_pid(rid)
+        helper.kill()  # TerminateProcess: no cleanup code runs in the helper
+        helper.wait(10)
+        wait_until(lambda: not orch.pid_alive(pid), timeout=10)
+        self.assertFalse(os.path.exists(self.fake(rid, ext=".quit")))
+        orch.finalize(self.con, rid, "exited", 1)
+        helper = self.start_helper()
+        wait_until(lambda: self.videos_of(rid) == [f"run-{rid}-1.mp4"], timeout=15)
+        self.assertEqual(self.stop_engine(helper), 0)
+
+    def test_engine_run_dead_keeps_video_succeeded_does_not(self):
+        orch.update_job(self.con, "robot", params={"command": py_cmd("import time, sys; time.sleep(2); sys.exit(1)")},
+                        max_retry=0, priority=9)
+        orch.create_job(self.con, "ok", "command", {"command": py_cmd("import time; time.sleep(2)")}, queue="ui")
+        bad, _ = orch.enqueue(self.con, "robot")
+        good, _ = orch.enqueue(self.con, "ok")
+        helper = self.start_helper()
+        wait_until(lambda: orch.screen_helper_states(self.con), timeout=15)
+        engine = self.start_engine("ui")
+        wait_until(lambda: orch.get_run(self.con, good)["status"] == "Succeeded", timeout=30)
+        self.assertEqual(orch.get_run(self.con, bad)["status"], "Dead")
+        wait_until(lambda: self.videos_of(good) == [] and self.videos_of(bad) == [f"run-{bad}-1.mp4"], timeout=15)
+        self.assertTrue(os.path.exists(self.fake(good, ext=".pid")), "the succeeded run was recorded, then deleted")
+        self.assertIn(f"screen recording kept: run-{bad}-1.mp4", self.log_lines(bad))
+        self.assertEqual(self.stop_engine(engine), 0)
+        self.assertEqual(self.stop_engine(helper), 0)
 
 
 if __name__ == "__main__":
