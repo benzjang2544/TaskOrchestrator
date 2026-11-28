@@ -295,6 +295,8 @@ class TestWebAccessMode(DBTestCase):
 
     def test_operator_rules_still_apply(self):
         self.assertEqual(self.post("/api/jobs/local-only/run", make_jwt())[0], 400)  # remote_run off
+        orch.create_job(self.con, "not found", "command", CMD, remote_run=1, enabled=False)
+        self.assertEqual(self.post("/api/jobs/not%20found/run", make_jwt())[0], 400)  # disabled, not 404
         self.assertEqual(self.post("/api/jobs/missing/run", make_jwt())[0], 404)
         self.assertEqual(self.post("/api/runs/999/cancel", make_jwt())[0], 404)
         self.assertEqual(len(orch.list_runs(self.con)), 0)

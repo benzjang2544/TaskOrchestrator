@@ -286,8 +286,12 @@ VIDEO_PATH = re.compile(r"/api/runs/(\d+)/video")
 
 
 def _http_error(e: orch.OrchError) -> HttpError:
-    msg = str(e)
-    return HttpError(403 if msg.startswith("permission denied") else 404 if "not found" in msg else 400, msg)
+    status = 403 if isinstance(e, orch.PermissionDenied) else 404 if isinstance(e, orch.NotFound) else 400
+    return HttpError(status, str(e))
+
+
+LOOPBACK_BINDS = ("127.0.0.1", "::1", "localhost")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -332,9 +336,21 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8",
                    headers)
 
+    def _check_host(self) -> None:
+        """--no-auth on loopback answers without a login, so the Host must name this machine: otherwise a page on
+        another site that re-points its own name at 127.0.0.1 (DNS rebinding) could read the run logs.
+        The access mode needs no check (every request carries a verified JWT), nor does a deliberate LAN bind."""
+        if self.auth.mode != "local" or self.server.server_address[0] not in LOOPBACK_BINDS:
+            return
+        port = self.server.server_address[1]
+        if self.headers.get("Host", "") not in {f"{h}:{port}" for h in LOOPBACK_HOSTS} | (
+                set(LOOPBACK_HOSTS) if port == 80 else set()):
+            raise HttpError(403, "unexpected Host: open the page as http://127.0.0.1:%d/" % port)
+
     def _handle(self, route) -> None:
         email, status = "-", 500
         try:
+            self._check_host()
             email, role = self.auth.identify(self)
             status, ctype, body, *extra = route(email, role)
             headers = extra[0] if extra else {}

@@ -394,6 +394,42 @@ class TestScreenRecorder(VideoCase):
         self.assertEqual(self.videos_of(rid), [])
         self.assertEqual(sum("screen recording skipped" in m for m in self.log_lines(rid)), 1)
 
+    def test_ffmpeg_outside_a_job_object_is_killed(self):
+        # without the kill-on-close Job Object ffmpeg would outlive a dead helper: refuse to run it at all
+        from unittest import mock
+        rid = self.running_run()
+        rec = self.recorder()
+        with mock.patch.object(orch, "WinJob", side_effect=OSError(5, "access denied")):
+            rec.tick()
+        self.assertIsNone(rec.ff)
+        time.sleep(1)
+        pid_file = self.fake(rid, ext=".pid")
+        if os.path.exists(pid_file):  # it may not even have got that far
+            self.assertFalse(orch.pid_alive(int(self.read(pid_file))))
+        live = orch.LiveView(self.con, "ui", self.ffmpeg)
+        orch.acquire_screen_helper(self.con, "ui", "host-a", os.getpid())
+        self.con.execute("UPDATE screen_helper SET watch_until='2999-01-01 00:00:00'")
+        with mock.patch.object(orch, "WinJob", side_effect=OSError(5, "access denied")):
+            live.tick()
+        self.assertIsNone(live.ff)
+
+    def test_low_disk_while_recording_stops_and_keeps_what_was_recorded(self):
+        rid = self.running_run()
+        rec = self.recorder()
+        rec.tick()
+        pid = self.fake_pid(rid)
+        self.addCleanup(setattr, orch, "VIDEO_MIN_FREE_MB", orch.VIDEO_MIN_FREE_MB)
+        orch.VIDEO_MIN_FREE_MB = 10 ** 12  # the disk filled up during the job
+        rec.tick()
+        rec.tick()
+        self.assertIsNone(rec.ff)
+        wait_until(lambda: not orch.pid_alive(pid))
+        self.assertTrue(os.path.exists(self.fake(rid, ext=".quit")), "stopped with 'q': the file is complete")
+        self.assertEqual(sum("screen recording stopped" in m for m in self.log_lines(rid)), 1)
+        orch.finalize(self.con, rid, "exited", 1)
+        rec.tick()
+        self.assertEqual(self.videos_of(rid), [f"run-{rid}-1.mp4"])  # the part before the stop is kept
+
     def test_failing_ffmpeg_is_not_restarted(self):
         starts = os.path.join(self.state, "starts.txt")
         self.ffmpeg = os.path.join(self.tmp, "broken_ffmpeg.bat")  # e.g. gdigrab cannot open the desktop

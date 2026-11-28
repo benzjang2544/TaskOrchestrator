@@ -90,6 +90,36 @@ class TestWebAccess(DBTestCase):
         for r in (rid, rid2):  # viewers read run logs: no operator email in them
             self.assertFalse([l for l in orch.get_logs(self.con, r) if OP in l["message"]])
 
+    def test_errors_are_typed(self):
+        orch.create_job(self.con, "x not found", "command", CMD, remote_run=1, enabled=False)
+        rid, _ = orch.enqueue(self.con, "x not found", trigger="manual")
+        cases = ((lambda: orch.web_enqueue(self.con, "x not found", VIEW), orch.PermissionDenied),
+                 (lambda: orch.web_enqueue(self.con, "missing", OP), orch.NotFound),
+                 (lambda: orch.web_cancel(self.con, 999, OP), orch.NotFound),
+                 (lambda: orch.web_cancel(self.con, rid, VIEW), orch.PermissionDenied),
+                 (lambda: orch.get_run(self.con, 999), orch.NotFound))
+        for call, cls in cases:
+            with self.assertRaises(cls):
+                call()
+        with self.assertRaises(orch.OrchError) as cm:  # disabled: a plain rule error, whatever the name says
+            orch.web_enqueue(self.con, "x not found", OP)
+        self.assertNotIsInstance(cm.exception, (orch.NotFound, orch.PermissionDenied))
+        self.assertTrue(issubclass(orch.NotFound, orch.OrchError) and issubclass(orch.PermissionDenied, orch.OrchError))
+
+    def test_repeated_denials_are_audited_once_a_minute(self):
+        orch.create_job(self.con, "allowed", "command", CMD, remote_run=1)
+        for _ in range(20):  # a script hammering run-now as a viewer
+            with self.assertRaises(orch.PermissionDenied):
+                orch.web_enqueue(self.con, "allowed", VIEW)
+        self.assertEqual([x[1] for x in self.audit()], ["denied"])
+        with self.assertRaises(orch.PermissionDenied):
+            orch.web_cancel(self.con, 1, VIEW)  # another target: its own row
+        self.assertEqual(len(self.audit()), 2)
+        self.con.execute("UPDATE web_audit SET ts='2000-01-01 00:00:00'")  # a minute later: recorded again
+        with self.assertRaises(orch.PermissionDenied):
+            orch.web_enqueue(self.con, "allowed", VIEW)
+        self.assertEqual(len(self.audit()), 3)
+
     def test_local_cancel_unchanged(self):
         orch.create_job(self.con, "a", "command", CMD)
         rid, _ = orch.enqueue(self.con, "a")

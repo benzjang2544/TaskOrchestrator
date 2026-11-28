@@ -37,6 +37,17 @@ class TestWebLocal(DBTestCase):
         status, _, body = self.req(path)
         return status, json.loads(body)
 
+    def test_host_must_be_this_machine(self):
+        # --no-auth answers without a login, so a page on another site that re-points its name at 127.0.0.1
+        # (DNS rebinding) must not read run logs: only Host values naming this machine's loopback are served
+        port = self.srv.server_address[1]
+        for host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
+            self.assertEqual(self.req("/api/state", headers={"Host": host})[0], 200, host)
+        for host in (f"evil.example:{port}", "evil.example", f"127.0.0.1.evil.example:{port}"):
+            status, _, body = self.req("/api/state", headers={"Host": host})
+            self.assertEqual(status, 403, host)
+            self.assertIn("Host", json.loads(body)["error"])
+
     def test_page_and_assets_with_security_headers(self):
         for path, ctype in (("/", "text/html"), ("/app.js", "text/javascript"), ("/app.css", "text/css")):
             status, headers, body = self.req(path)

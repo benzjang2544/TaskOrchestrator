@@ -215,6 +215,11 @@ index: `(queue, status, priority, scheduled_at, id)` สำหรับการ
 
 ### สั่งงานจากเว็บ (`web_enqueue`, `web_cancel`)
 ทั้งสองตัวตรวจกฎและเขียน `web_audit` ใน transaction เดียวกัน คำสั่งที่ถูกปฏิเสธจะบันทึก `denied` แล้ว raise `OrchError`
+- ทุกฟังก์ชันของเว็บ (`web_enqueue`, `web_cancel`, `screen_watch`, `web_video`) เริ่มด้วย `_require_operator` ซึ่งตรวจ role ด้วยการ**อ่าน**ก่อน
+  ถ้าไม่ใช่ operator จะ raise `PermissionDenied` และบันทึก `denied` แต่การปฏิเสธแบบเดียวกัน (อีเมล + เป้าหมาย + ข้อความเดียวกัน)
+  ภายใน `DENIED_AUDIT_EVERY` = 60 วินาทีจะไม่เขียนซ้ำ viewer ที่ยิง request ถี่ๆ จึงไม่ทำให้ `web_audit` โตไม่หยุด และไม่ได้ write lock ของ DB ทุก request
+- error ที่มี type: `NotFound` (ไม่มี job/run/ไฟล์) และ `PermissionDenied` เป็น subclass ของ `OrchError` (CLI ยัง exit 2 เหมือนเดิม)
+  เว็บแปลงเป็น 404 / 403 ตาม type ส่วน `OrchError` อื่นเป็น 400 ไม่ได้ดูจากข้อความ ชื่อ job ที่มีคำว่า "not found" จึงไม่ทำให้ได้ 404 ผิด
 - `web_enqueue(con, name, email)`: ต้องเป็น `operator` และงานต้อง `remote_run=1` และ `enabled=1` จากนั้นเข้าคิวด้วย trigger `web` (ข้าม dedup)
 - `web_cancel(con, run_id, email)`: ต้องเป็น `operator` ยกเลิกได้ทุกงานโดยไม่ดู `remote_run` เพราะการยกเลิกไม่ได้สั่งรันอะไรใหม่
   โดย `error` ของ run จะเป็น `cancelled by web`
@@ -271,7 +276,10 @@ helper เป็นโปรเซสแยกที่รันใน session �
 - **อัด (F4):** `ScreenRecorder.tick()` หา run ของคิวที่เป็น `Running` ถ้ายังไม่ได้อัด run นั้นจะเปิด ffmpeg
   (`video_command`: gdigrab 5 fps, libx264, fragmented MP4, `-t` = timeout ของ Job + 60 วินาที และถ้า timeout เป็น 0 ใช้ 4 ชั่วโมง + 60)
   ไปที่ `videos/run-<id>-<n>.rec.mp4` โดย `<n>` = เลขส่วนถัดไปของ run นั้น ffmpeg อยู่ใน `WinJob(kill_on_close=True)`
-  ถ้า helper ตายหรือถูก kill ffmpeg ก็ตายตาม ถ้าดิสก์ว่างน้อยกว่า `VIDEO_MIN_FREE_MB` จะไม่อัดและเขียน WARN ลง log ของ run ครั้งเดียว
+  ถ้า helper ตายหรือถูก kill ffmpeg ก็ตายตาม ถ้าใส่ ffmpeg ลง Job Object ไม่ได้ จะฆ่า ffmpeg ทิ้งและถือว่าเริ่มไม่สำเร็จ
+  (ไม่อย่างนั้น ffmpeg จะรันต่อหลัง helper ตาย และภาพสดไม่มี `-t`) ถ้าดิสก์ว่างน้อยกว่า `VIDEO_MIN_FREE_MB` จะไม่อัดและเขียน WARN ลง log ของ run ครั้งเดียว
+  ถ้าดิสก์เต็มลง**ระหว่าง**อัด (ตรวจทุก tick) จะหยุด ffmpeg ด้วย `q` และเขียน `screen recording stopped` ลง log ของ run ส่วนที่อัดได้แล้วยังถูกตัดสินตามปกติ
+  เพื่อไม่ให้วิดีโอแย่งพื้นที่ของ `orch.db` ซึ่งอยู่บนดิสก์เดียวกัน
 - **หยุด:** เมื่อ run นั้นไม่ได้อยู่ในสถานะ `Running` แล้ว helper จะส่ง `q` ทาง stdin ให้ ffmpeg (ffmpeg ปิดไฟล์ให้เรียบร้อย) และรอ `VIDEO_STOP_GRACE`
   ถ้ายังไม่จบจะ `kill_tree` จากนั้นเรียก `settle_videos`
 - **ตัดสิน (`settle_videos`):** ไฟล์ `.rec.mp4` ของ run ที่จบแล้ว **ทุกคิว** ถ้าสถานะเป็น `Failed`/`Dead` จะเปลี่ยนชื่อเป็น `.mp4`
@@ -432,6 +440,9 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 ### เว็บ (`orch_web.py`, Phase 2 slice S2–S3)
 - `make_server(bind, port, auth)` สร้าง `ThreadingHTTPServer` แต่ละ request เปิด `connect()` ของตัวเองแล้วปิด ทุกการเขียนอยู่ใน `web_enqueue`/`web_cancel` (`tx()`)
 - โหมด `local` (`--no-auth`): ทุกคนเป็น `viewer` และ POST ถูกปฏิเสธ (403) ก่อนถึง `orch.py`
+  ถ้า bind loopback (ค่าเริ่มต้น) header `Host` ต้องเป็น `127.0.0.1:<port>`, `localhost:<port>` หรือ `[::1]:<port>` ไม่อย่างนั้นตอบ 403
+  เพื่อกัน DNS rebinding (เว็บอื่นชี้ชื่อของตัวเองมาที่ 127.0.0.1 แล้วอ่าน log ได้ เพราะโหมดนี้ไม่มีการล็อกอิน) ส่วนโหมด `access` ไม่ต้องตรวจเพราะทุก request มี JWT
+  และถ้าตั้ง `--bind` เป็นที่อยู่ LAN ไว้เอง ก็ไม่ตรวจ เพราะชื่อที่เข้ามาได้มีหลายแบบ
 - โหมด `access` (ค่าปกติ): ต้องตั้ง `ORCH_WEB_TEAM` + `ORCH_WEB_AUD` ไม่อย่างนั้น `orch.py web` exit 2 ทุก request (รวมหน้าเว็บ) ต้องมี JWT
   จาก header `Cf-Access-Jwt-Assertion` หรือ cookie `CF_Authorization` ที่ `AccessVerifier` ตรวจผ่าน ไม่ผ่านตอบ 401 และไม่เชื่อ header `Cf-Access-Authenticated-User-Email` เลย
 - `AccessVerifier`: รับเฉพาะ `RS256`, ตรวจลายเซ็น PKCS#1 v1.5 + SHA-256 ด้วย `pow(sig, e, n)` แล้วเทียบทั้งก้อนด้วย `hmac.compare_digest`,
@@ -440,7 +451,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
   ถ้ายังไม่เคยดึงได้เลยตอบ 503 (ครั้งแรกนี้ทุก request รอผลการดึงใน lock เพราะยังไม่มี key ให้ใช้)
   ส่วนการดึงใหม่หลังจากนั้นทำ**นอก lock** และลองได้ครั้งเดียวต่อ `KEYS_MIN_REFETCH` ไม่ว่าจะสำเร็จหรือล้มเหลว ระหว่างที่ดึงหรือดึงไม่สำเร็จ
   request อื่นใช้ key เดิมต่อ ถ้า Cloudflare มีปัญหา เว็บจึงไม่ค้างรอ timeout 10 วินาทีทุก request (แก้หลังรีวิว Phase 2 เมื่อ 2026-11-28)
-- role มาจาก `web_role(email)` ส่วนการตรวจว่าเป็น operator และการบันทึก `denied` ทำใน `web_enqueue`/`web_cancel` (`permission denied` → 403, `not found` → 404, อื่น ๆ → 400)
+- role มาจาก `web_role(email)` ส่วนการตรวจว่าเป็น operator และการบันทึก `denied` ทำใน `orch.py` (`_require_operator`) เว็บแปลง error ตาม type (`PermissionDenied` → 403, `NotFound` → 404, อื่น ๆ → 400)
 - GET `/`, `/app.js`, `/app.css`, `/api/state`, `/api/runs/<id>/logs?after=<log_id>` (สูงสุด `MAX_LOG_LINES` = 500 บรรทัด, `more` บอกว่ายังมีต่อ)
 - POST `/api/jobs/<name>/run`, `/api/runs/<id>/cancel`: body ไม่เกิน `MAX_BODY` = 4 KB, ต้องมี `X-Orch-Request: 1` และ `Origin` (ถ้ามี) ต้องตรงกับ `Host` แล้วจึงตรวจ role
 - `/api/state` ส่งเฉพาะชื่อ คิว enabled และคำอธิบายของ Job ที่เปิด `remote_run` **ไม่ส่ง params** เพราะอาจมี connection string
@@ -453,6 +464,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
     ถ้าไม่มี ตอบ 204 พร้อม header `X-Orch-Screen` = `no-helper` / `no-job` / `waiting`
   - GET `/api/runs/<id>/video?n=<n>`: `web_video` ตรวจ operator (viewer → 403 + `denied`) และสร้าง path `videos/run-<id>-<n>.mp4` เอง (`<id>`/`<n>` ต้องเป็นตัวเลข จึงไม่มี path traversal)
     ไฟล์ `.rec.mp4` ที่ยังไม่ได้ตัดสินจะไม่ถูกส่ง (404) audit `video` บันทึกครั้งแรกที่แต่ละอีเมลขอแต่ละไฟล์ (เครื่องเล่นส่ง Range หลายครั้งต่อการดูหนึ่งครั้ง)
+    ตรวจด้วยการอ่านก่อน request ที่ตามมาจึงไม่เขียน DB ส่วน operator ที่ขอไฟล์ที่ไม่มีได้ 404 โดยไม่บันทึก audit
   - Range: `byte_range` รับ `bytes=a-b`, `bytes=a-`, `bytes=-n` แบบช่วงเดียว ตอบ 206 + `Content-Range` ถ้าเริ่มเลยท้ายไฟล์ตอบ 416 + `Content-Range: bytes */<size>`
     ส่วน Range ที่อ่านไม่ออกหรือมีหลายช่วงจะถูกมองข้าม และส่งทั้งไฟล์ (200) ตามที่ RFC 9110 อนุญาต ไฟล์ถูกส่งเป็นก้อนละ `FILE_CHUNK` = 64 KB ไม่โหลดทั้งไฟล์เข้าหน่วยความจำ
     ไฟล์เปิด**ก่อน**ส่ง header และใช้ขนาดจากไฟล์ที่เปิดอยู่ (`fstat`) ถ้า `expire_videos` ลบไปแล้วจะตอบ 404 ปกติ (เดิมส่ง header ไปก่อนแล้วจึงเปิดไฟล์ response จึงเสีย)
@@ -574,6 +586,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `VIDEO_STOP_GRACE` | 5 s | เวลารอ ffmpeg ปิดไฟล์หลังส่ง `q` ก่อนจะ kill |
 | `VIDEO_EXPIRE_EVERY` | 3600 s | ความถี่ของการลบวิดีโอตามอายุ |
 | `LIVE_WATCH_SEC` | 30 s | คำขอภาพสดแต่ละครั้งเปิดภาพสดไว้นานเท่านี้ |
+| `DENIED_AUDIT_EVERY` | 60 s | การปฏิเสธแบบเดียวกัน (อีเมล + เป้าหมาย + ข้อความ) บันทึกใน `web_audit` ได้ไม่เกินหนึ่งแถวต่อช่วงนี้ |
 | `LIVE_RETRY_SEC` | 30 s | เวลารอก่อนเปิด ffmpeg ของภาพสดใหม่ หลังจากมันจบเอง |
 | `LIVE_FPS` / `LIVE_WIDTH` | 0.5 / 1280 px | ภาพสดอัปเดตทุก 2 วินาที / ความกว้างของภาพ |
 | `ENGINE_RELAUNCH_MIN` | 5 นาที | ช่วงของ trigger ที่ทำซ้ำใน install-startup |

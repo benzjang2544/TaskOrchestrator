@@ -37,6 +37,14 @@ class OrchError(Exception):
     """User-facing error (bad input, missing job, validation failure...)."""
 
 
+class NotFound(OrchError):
+    """No such job, run or file (the web answers 404)."""
+
+
+class PermissionDenied(OrchError):
+    """The signed-in web user's role does not allow this (the web answers 403)."""
+
+
 # ---------------------------------------------------------------------------
 # Time helpers — local naive "YYYY-MM-DD HH:MM:SS" strings (no DST handling)
 # ---------------------------------------------------------------------------
@@ -556,7 +564,7 @@ def _row_to_job(con, row) -> dict:
 def get_job(con, name: str) -> dict:
     row = con.execute("SELECT * FROM job_def WHERE name=?", (name,)).fetchone()
     if row is None:
-        raise OrchError(f"job {name!r} not found")
+        raise NotFound(f"job {name!r} not found")
     return _row_to_job(con, row)
 
 
@@ -623,7 +631,7 @@ def update_job(con, name: str, *, job_type: str | None = None, params: dict | No
     with tx(con):
         row = con.execute("SELECT * FROM job_def WHERE name=?", (name,)).fetchone()
         if row is None:
-            raise OrchError(f"job {name!r} not found")
+            raise NotFound(f"job {name!r} not found")
         f = {k: row[k] for k in JOB_DEFAULTS}
         f.update({k: v for k, v in fields.items() if v is not None})
         for key in ("after_job", "description"):  # "" clears
@@ -661,7 +669,7 @@ def set_enabled(con, name: str, enabled: bool) -> dict:
     with tx(con):
         row = con.execute("SELECT id FROM job_def WHERE name=?", (name,)).fetchone()
         if row is None:
-            raise OrchError(f"job {name!r} not found")
+            raise NotFound(f"job {name!r} not found")
         con.execute("UPDATE job_def SET enabled=? WHERE id=?", (1 if enabled else 0, row["id"]))
         if enabled:
             _reanchor_schedules(con, row["id"], now)
@@ -672,7 +680,7 @@ def delete_job(con, name: str) -> None:
     with tx(con):
         row = con.execute("SELECT id FROM job_def WHERE name=?", (name,)).fetchone()
         if row is None:
-            raise OrchError(f"job {name!r} not found")
+            raise NotFound(f"job {name!r} not found")
         deps = [r[0] for r in con.execute("SELECT name FROM job_def WHERE after_job=? ORDER BY name", (name,))]
         if deps:
             raise OrchError(f"job {name!r} is referenced by after_job of: {', '.join(deps)} "
@@ -728,7 +736,7 @@ def enqueue(con, name: str, trigger: str = "manual", scheduled_at: str | None = 
     with tx(con):
         job = con.execute("SELECT * FROM job_def WHERE name=?", (name,)).fetchone()
         if job is None:
-            raise OrchError(f"job {name!r} not found")
+            raise NotFound(f"job {name!r} not found")
         return _enqueue(con, job, trigger, scheduled_at)
 
 
@@ -774,7 +782,7 @@ def _cancel_run(con, run_id: int, by: str = "user") -> str:
     """cancel_run body. Caller holds the transaction."""
     row = con.execute("SELECT status FROM job_run WHERE id=?", (run_id,)).fetchone()
     if row is None:
-        raise OrchError(f"run #{run_id} not found")
+        raise NotFound(f"run #{run_id} not found")
     if row["status"] == "Pending":
         con.execute("UPDATE job_run SET status='Cancelled', finished_at=?, error=? WHERE id=?",
                     (now_str(), f"cancelled by {by}", run_id))
@@ -791,7 +799,7 @@ def _cancel_run(con, run_id: int, by: str = "user") -> str:
 def get_run(con, run_id: int) -> dict:
     row = con.execute("SELECT * FROM job_run WHERE id=?", (run_id,)).fetchone()
     if row is None:
-        raise OrchError(f"run #{run_id} not found")
+        raise NotFound(f"run #{run_id} not found")
     return dict(row)
 
 
@@ -855,49 +863,72 @@ def _web_audit(con, email: str, action: str, target, result: str) -> None:
                 (now_str(), email, action, str(target), result))
 
 
+DENIED_AUDIT_EVERY = 60  # the same denial (email, target, reason) is written at most once per this many seconds
+
+
+def _denial_recent(con, email: str, target, result: str) -> bool:
+    return con.execute("SELECT 1 FROM web_audit WHERE action='denied' AND email=? AND target=? AND result=? AND ts>=?",
+                       (email, str(target), result, add_seconds(now_str(), -DENIED_AUDIT_EVERY))).fetchone() is not None
+
+
+def _audit_denied(con, email: str, target, result: str) -> None:
+    """Audit a refusal, but not again while an identical one is recent: a script repeating a forbidden request
+    must not grow web_audit without bound. Caller holds the transaction."""
+    if not _denial_recent(con, email, target, result):
+        _web_audit(con, email, "denied", target, result)
+
+
+def _require_operator(con, email: str, target, what: str) -> None:
+    """Raise PermissionDenied (audited) unless `email` is an operator. Checked by reading first, so a viewer's
+    request takes the DB write lock only when its denial is due to be recorded."""
+    if web_role(con, email) == "operator":
+        return
+    reason = "permission denied: operator role required"
+    if not _denial_recent(con, email, target, f"{what}: {reason}"):
+        with tx(con):
+            _audit_denied(con, email, target, f"{what}: {reason}")
+    raise PermissionDenied(reason)
+
+
 def list_web_audit(con, limit: int = 100) -> list[dict]:
     return [dict(r) for r in con.execute("SELECT * FROM web_audit ORDER BY id DESC LIMIT ?", (limit,))]
 
 
 def web_enqueue(con, name: str, email: str) -> tuple[int, str]:
     """Queue a run from the web: operator only, job enabled with remote_run=1. Denials are audited too."""
+    _require_operator(con, email, name, "run")
     with tx(con):
         job = con.execute("SELECT * FROM job_def WHERE name=?", (name,)).fetchone()
-        if web_role(con, email) != "operator":
-            reason = "permission denied: operator role required"
-        elif job is None:
-            reason = f"job {name!r} not found"
+        if job is None:
+            error = NotFound(f"job {name!r} not found")
         elif not job["remote_run"]:
-            reason = f"job {name!r} does not allow remote run (turn on remote_run on the machine)"
+            error = OrchError(f"job {name!r} does not allow remote run (turn on remote_run on the machine)")
         elif not job["enabled"]:
-            reason = f"job {name!r} is disabled"
+            error = OrchError(f"job {name!r} is disabled")
         else:
-            reason = None
+            error = None
             rid, status = _enqueue(con, job, "web")
             add_log(con, rid, "INFO", "queued from web")  # who: web_audit only (viewers read run logs)
             _web_audit(con, email, "run", name, f"#{rid} {status}")
-        if reason:
-            _web_audit(con, email, "denied", name, f"run: {reason}")
-    if reason:
-        raise OrchError(reason)
+        if error:
+            _audit_denied(con, email, name, f"run: {error}")
+    if error:
+        raise error
     return rid, status
 
 
 def web_cancel(con, run_id: int, email: str) -> str:
     """Cancel a run from the web: operator only (any job: cancelling starts nothing). Denials are audited."""
+    _require_operator(con, email, run_id, "cancel")
     with tx(con):
-        if web_role(con, email) != "operator":
-            reason = "permission denied: operator role required"
-        else:
-            try:
-                result, reason = _cancel_run(con, run_id, by="web"), None  # the email goes to web_audit only
-                _web_audit(con, email, "cancel", run_id, result)
-            except OrchError as e:
-                reason = str(e)
-        if reason:
-            _web_audit(con, email, "denied", run_id, f"cancel: {reason}")
-    if reason:
-        raise OrchError(reason)
+        try:
+            result, error = _cancel_run(con, run_id, by="web"), None  # the email goes to web_audit only
+            _web_audit(con, email, "cancel", run_id, result)
+        except OrchError as e:
+            error = e
+            _audit_denied(con, email, run_id, f"cancel: {e}")
+    if error:
+        raise error
     return result
 
 
@@ -1803,8 +1834,10 @@ class _Ffmpeg:
         if IS_WIN:
             try:
                 self.job = WinJob(self.proc, kill_on_close=True)
-            except OSError:
-                log.exception("ffmpeg pid %d is not in a kill-on-close job", self.proc.pid)
+            except OSError as e:
+                # outside the job it would outlive a dead helper (the live view has no -t): do not run it at all
+                kill_tree(self.proc.pid, self.proc)
+                raise OSError(f"ffmpeg not started: cannot put it in a kill-on-close Job Object ({e})") from e
 
     @property
     def pid(self) -> int:
@@ -1834,6 +1867,10 @@ class _Ffmpeg:
             self.job.close()
 
 
+def _free_mb(folder: str) -> int:
+    return shutil.disk_usage(folder).free // (1024 * 1024)
+
+
 def _running_run(con, queue: str):
     return con.execute("SELECT r.id, j.timeout_sec FROM job_run r LEFT JOIN job_def j ON j.id=r.job_id"
                        " WHERE r.queue=? AND r.status='Running' ORDER BY r.id LIMIT 1", (queue,)).fetchone()
@@ -1860,6 +1897,13 @@ class ScreenRecorder:
                         self.run_id, code, self.ff.log_name)
             self.ff.stop()
             self.ff = None
+        if self.ff is not None and (free_mb := _free_mb(videos_dir())) < VIDEO_MIN_FREE_MB:
+            # the disk filled up during the job: stop with 'q' so the part already recorded stays playable and
+            # is decided as usual, before videos starve orch.db (same disk) of space
+            self.stop()
+            with tx(self.con):
+                add_log(self.con, self.run_id, "WARN", f"screen recording stopped: {free_mb} MB free on the disk of"
+                        f" {videos_dir()}, needs {VIDEO_MIN_FREE_MB} MB")
         if run is not None and self.run_id is None:
             self.run_id = run["id"]
             self._start(run["id"], run["timeout_sec"])
@@ -1867,7 +1911,7 @@ class ScreenRecorder:
     def _start(self, run_id: int, timeout_sec: int | None) -> None:
         folder = videos_dir()
         os.makedirs(folder, exist_ok=True)
-        free_mb = shutil.disk_usage(folder).free // (1024 * 1024)
+        free_mb = _free_mb(folder)
         if free_mb < VIDEO_MIN_FREE_MB:
             with tx(self.con):
                 add_log(self.con, run_id, "WARN", f"screen recording skipped: {free_mb} MB free on the disk of"
@@ -1914,24 +1958,17 @@ def screen_watch(con, queue: str, email: str) -> dict:
     not per frame: when the queue's watch had expired (a new viewing), or when this operator has no `screen`
     row for the queue in the last LIVE_WATCH_SEC (someone else's watch was on; while the two overlap, the
     joiner gets a row about every LIVE_WATCH_SEC). A viewer's request is denied and audited."""
+    _require_operator(con, email, queue, "screen")
     with tx(con):
-        if web_role(con, email) != "operator":
-            _web_audit(con, email, "denied", queue, "screen: permission denied: operator role required")
-            reason = "permission denied: operator role required"
-        else:
-            reason = None
-            now = now_str()
-            row = con.execute("SELECT watch_until FROM screen_helper WHERE queue=?", (queue,)).fetchone()
-            if row is not None:
-                expired = not row["watch_until"] or row["watch_until"] <= now
-                seen = con.execute("SELECT 1 FROM web_audit WHERE action='screen' AND email=? AND target=? AND ts>=?",
-                                   (email, queue, add_seconds(now, -LIVE_WATCH_SEC))).fetchone()
-                if expired or seen is None:
-                    _web_audit(con, email, "screen", queue, "live view started")
-                con.execute("UPDATE screen_helper SET watch_until=? WHERE queue=?",
-                            (add_seconds(now, LIVE_WATCH_SEC), queue))
-    if reason:
-        raise OrchError(reason)
+        now = now_str()
+        row = con.execute("SELECT watch_until FROM screen_helper WHERE queue=?", (queue,)).fetchone()
+        if row is not None:
+            expired = not row["watch_until"] or row["watch_until"] <= now
+            seen = con.execute("SELECT 1 FROM web_audit WHERE action='screen' AND email=? AND target=? AND ts>=?",
+                               (email, queue, add_seconds(now, -LIVE_WATCH_SEC))).fetchone()
+            if expired or seen is None:
+                _web_audit(con, email, "screen", queue, "live view started")
+            con.execute("UPDATE screen_helper SET watch_until=? WHERE queue=?", (add_seconds(now, LIVE_WATCH_SEC), queue))
     state = next((s for s in screen_helper_states(con) if s["queue"] == queue), None)
     return {"helper_running": bool(state and state["running"]),
             "job_running": _running_run(con, queue) is not None}
@@ -1951,20 +1988,13 @@ def web_video(con, run_id: int, n: int, email: str) -> str:
     operator is audited (a player sends many Range requests per viewing); a viewer is denied and audited."""
     name = f"run-{run_id}-{n}.mp4"
     path = os.path.join(videos_dir(), name)
-    with tx(con):
-        if web_role(con, email) != "operator":
-            reason = "permission denied: operator role required"
-        elif not os.path.isfile(path):
-            reason = f"video {name} not found"
-        else:
-            reason = None
-            if con.execute("SELECT 1 FROM web_audit WHERE action='video' AND email=? AND target=?",
-                           (email, name)).fetchone() is None:
-                _web_audit(con, email, "video", name, "viewed")
-        if reason:
-            _web_audit(con, email, "denied", name, f"video: {reason}")
-    if reason:
-        raise OrchError(reason)
+    _require_operator(con, email, name, "video")
+    if not os.path.isfile(path):
+        raise NotFound(f"video {name} not found")  # an operator's miss: nothing to audit
+    if con.execute("SELECT 1 FROM web_audit WHERE action='video' AND email=? AND target=?",
+                   (email, name)).fetchone() is None:  # read first: a player's Range requests write nothing
+        with tx(con):
+            _web_audit(con, email, "video", name, "viewed")
     return path
 
 
