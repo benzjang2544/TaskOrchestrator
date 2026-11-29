@@ -47,7 +47,7 @@ Orch แจกบน git ภายใต้ Apache-2.0 ให้คนนอก�
 | รีวิวโค้ดรอบแรกและรอบสอง (4 model) | ✅ แก้แล้ว 2026-11-29 (schema v5) | `docs/changelog.md`, commit `0c6d76a` |
 | Test อัตโนมัติ | ✅ 241 test ผ่าน (skip 1) และ `ORCH_STRESS=1` ผ่าน | `python -m unittest discover -s tests` |
 | Security check | ⏳ ผ่านบางส่วน ตัดสินใจครบแล้ว เหลือข้อที่ต้องทำบนเครื่องจริง | `docs/security-check.md` หัวข้อ 8 |
-| ทดสอบบนเครื่องจริงและ UAT | ⏳ ยังไม่เริ่ม | `docs/runbook.md` หัวข้อ 10, checklist ใน README |
+| ทดสอบบนเครื่องจริงและ UAT | ⏳ ส่วน ก–ข ผ่าน 2026-11-29 บน TEST-PC (อัปเดตจาก Phase 1) · ส่วน ค รอ IT ตั้ง Cloudflare | `docs/runbook.md` หัวข้อ 10, `docs/it-request-cloudflare.md` |
 | GATE B, release, closeout | ⏳ รอข้อด้านบน | |
 
 ## รอเจ้าของระบบตัดสินใจ

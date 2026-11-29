@@ -289,15 +289,20 @@ stress test (SPEC §11) เปิด engine 3 คิวพร้อมกัน 
 
 ทำบนเครื่องที่ไม่มี Comodo โดยล็อกอินเป็น user ของ robot ซึ่งติดตั้ง ffmpeg แล้ว (`winget install Gyan.FFmpeg`) และตั้งหน้าเว็บตาม MANUAL §9.3 ไว้แล้ว
 
-- [ ] **ติดตั้ง**: `setup-ui.bat -Screen` ต้องจบด้วย `ตัวจับภาพ : ทำงานอยู่` และ `logs\screen-ui.log` มี `screen helper for queue 'ui' started`
+- [x] **ติดตั้ง**: `setup-ui.bat -Screen` ต้องจบด้วย `ตัวจับภาพ : ทำงานอยู่` และ `logs\screen-ui.log` มี `screen helper for queue 'ui' started`
+      — ผ่าน 2026-11-29 TEST-PC (อัปเดตจาก Phase 1 ตาม MANUAL §1.3, ffmpeg 9.1 Gyan full build)
 - [ ] **ไม่มี ffmpeg**: ตั้ง `ORCH_FFMPEG` ไปที่ไฟล์ที่ไม่มีอยู่ แล้ว `Start-ScheduledTask 'Orch Screen (ui)'` ต้องเห็น `not started: ORCH_FFMPEG ...` ใน `logs\screen-ui.log`
 - [ ] **วิดีโอของงานที่ล้มเหลว**: งานคิว `ui` ที่จบด้วย exit code 1 (เช่น `python -c "import time,sys; time.sleep(20); sys.exit(1)"`) ต้องได้ไฟล์ `videos\run-<id>-1.mp4`
       ที่เปิดด้วย Windows Media Player ได้ และเห็นหน้าจอตลอดช่วงที่งานรัน ส่วนงานที่สำเร็จต้องไม่มีไฟล์เหลือ
       — ผ่านบางส่วน 2026-11-28 TEST-PC (ffmpeg 9.1): engine `ui` + `orch.py screen` ที่รันเองใน session ที่ล็อกอิน (ไม่ผ่าน task)
       งานที่ Dead ได้ `run-1-1.mp4` เปิดได้ (ffprobe: h264 1920×1080, 8.2 วินาที) งานที่สำเร็จไม่มีไฟล์ ยังไม่ได้เปิดดูด้วยตา
+      — ผ่าน 2026-11-29 TEST-PC ผ่าน task `Orch Screen (ui)`: งานที่ Dead ได้ `run-107-1.mp4` (h264 1920×1080, 20.4 วินาที)
+      งานที่สำเร็จถูกลบ (`deleted recording ... (run Succeeded)`) ยังไม่ได้เปิดดูด้วยตา
 - [ ] **ถูก kill กลางทาง**: ระหว่างงานยาวรันอยู่ `Stop-ScheduledTask 'Orch Screen (ui)'` ต้องไม่มี `ffmpeg.exe` ใน Task Manager ภายใน 5 วินาที
       แล้ว `Start-ScheduledTask` อีกครั้ง เมื่องานจบเป็น Failed ต้องได้ทั้ง `run-<id>-1.mp4` (ไฟล์ที่ถูก kill ต้องยังเล่นได้) และ `run-<id>-2.mp4`
       — ผ่านบางส่วน 2026-11-28 TEST-PC: ffmpeg ที่ถูก kill ตอน 5 วินาทีได้ไฟล์ที่เปิดได้ 4 วินาที (ffprobe) หลังแก้คำสั่งใน design §9.4
+      — 2026-11-29 TEST-PC ผ่าน task: หลัง `Stop-ScheduledTask` ไม่มี `ffmpeg.exe` ภายใน 1.1 วินาที task กลับมาเองใน 140 วินาที
+      และลบไฟล์ค้างของงานที่สำเร็จ (ยังไม่ได้ลองกับงานที่จบเป็น Failed ซึ่งต้องได้สองไฟล์)
       (คำสั่งเดิมได้ไฟล์ 36 bytes ที่เปิดไม่ได้) ยังไม่ได้ลองผ่าน `Stop-ScheduledTask`
 - [ ] **ดูวิดีโอจากมือถือ**: เปิดหน้าเว็บผ่าน Tunnel ด้วยอีเมล operator แล้วกด **วิดีโอ 1** ต้องเล่นได้และเลื่อนไปช่วงกลางได้ทั้งบน iPhone (Safari) และ Android (Chrome)
 - [ ] **หน้าจอสดจากมือถือ**: ระหว่างงานคิว `ui` รันอยู่ กด **ดูหน้าจอสด** ต้องเห็นภาพที่เปลี่ยนทุก 2 วินาที และ `orch.py web-user audit` มีแถว `screen` หนึ่งแถว
