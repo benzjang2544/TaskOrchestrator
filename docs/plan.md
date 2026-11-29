@@ -59,10 +59,22 @@ Orch แจกบน git ภายใต้ Apache-2.0 ให้คนนอก�
 
 ## งานที่เหลือ (ตามลำดับ)
 
-1. push branch (เมื่อเจ้าของสั่ง) แล้วแตก zip จาก `package.bat` บนเครื่องจริง
-2. ติดตั้งบนเครื่องจริงตาม MANUAL §1.3: ส่วน ก–ข (ตัวหลัก, `setup-ui.bat -Screen`, ตรวจงานเดิม) แล้วส่วน ค (Cloudflare, `setup.bat -Web`) บันทึกเวอร์ชันของ ffmpeg ใน runbook หัวข้อ 2
-3. UAT กับ Cloudflare จริงจากมือถือตาม MANUAL §9.3 และไล่ checklist "Phase 2B" และข้อที่ยังไม่ติ๊กใน "Manual test checklist" ของ README
-4. ลอง restore จาก backup หนึ่งครั้ง และจำลองความล้มเหลวของ `Orch Web` และ `Orch Screen (ui)` อย่างละครั้ง (runbook หัวข้อ 10)
-5. กรอกชื่อเจ้าของ ผู้ติดต่อ และที่เก็บ backup ใน runbook หัวข้อ 1 และ 6
-6. GATE B: เจ้าของระบบดูผลข้อ 2–5 แล้วอนุมัติ
-7. Release: merge เข้า `main`, ติด tag, บันทึกใน changelog แล้ว closeout (สรุปงาน, ปิดข้อที่ค้างในเอกสาร)
+ทำแล้ว (2026-11-29): push และเปิด PR #1, ติดตั้งบน TEST-PC ตาม MANUAL §1.3 ส่วน ก–ข (อัปเดตจาก Phase 1), ตัวจับภาพ 3 ข้อใน README,
+จำลองความล้มเหลวของ `Orch Screen (ui)`, ซ้อม restore กับสำเนา (แก้ขั้นตอนใน MANUAL §10.6.5) และส่งคำขอ Cloudflare ให้ IT
+
+**ต้องรอ IT** (`docs/it-request-cloudflare.md`):
+1. MANUAL §1.3 ส่วน ค: `setx /M`, operator, Remote run ของ Job ทดสอบ, `setup.bat -Web`
+2. UAT ผ่าน Cloudflare จากมือถือ (§9.3 ขั้น 10) และ checklist ของ README ที่ต้องใช้หน้าเว็บ: วิดีโอและหน้าจอสดจากมือถือ, หยุดจับภาพเมื่อปิด, viewer
+3. จำลองความล้มเหลวของ `Orch Web` (กลับมาเองภายใน 5 นาทีและตอบ 401) และยิง request ตรงด้วย JWT ของ viewer (security-check หัวข้อ 2)
+
+**ทำได้โดยไม่ต้องรอ IT:**
+4. restore จริงตาม MANUAL §10.6.5 บนเครื่องในช่วงหยุดงาน (ประมาณ 10 นาที)
+5. checklist ที่เหลือของตัวจับภาพ: ไม่มี ffmpeg (ต้องใช้ `setx /M`), RDP ที่จอกว้างเป็นเลขคี่, RDP ถูกย่อหรือตัด
+6. กรอกชื่อเจ้าของ ผู้ติดต่อ และที่เก็บ backup ใน runbook หัวข้อ 1 และ 6
+7. ลบ Job ทดสอบ `uat-*` หลังทดสอบเว็บเสร็จ
+
+**ปิด Phase:**
+8. GATE B: เจ้าของระบบดูผลข้อ 1–6 แล้วอนุมัติ
+9. Release: merge PR #1 เข้า `main`, ติด tag, บันทึกใน changelog แล้ว closeout (สรุปงาน, ปิดข้อที่ค้างในเอกสาร)
+
+ข้อที่ค้างจาก Phase 1 และไม่ขวางการปิด Phase 2: setup บนเครื่องที่ไม่มี Python และภาษาไทยใน GUI (README "Manual test checklist")

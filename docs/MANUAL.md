@@ -133,7 +133,7 @@ log ของการติดตั้งอยู่ที่ `C:\Orch\logs\s
    - คิว boot อื่นที่ไม่ใช่ `default`: `setup.bat -Queue <คิว>`
    - ใส่ `-AllowUser` ชุดเดิมทุกครั้ง เพราะ setup ตั้งสิทธิ์ของโฟลเดอร์ใหม่ทุกครั้งที่รัน
 9. **ตรวจว่างานเดิมยังทำงานเหมือนเดิม** ก่อนไปต่อ:
-   - `Get-ScheduledTask 'Orch*'` ต้องมี task ครบเท่ากับที่จดไว้ในขั้น 2 (บวก `Orch Screen (ui)` ถ้าใส่ `-Screen`) และทุกตัวเป็น `Ready` หรือ `Running`
+   - `Get-ScheduledTask 'Orch*'` ใน PowerShell แบบ Administrator (หน้าต่างธรรมดาไม่เห็น task ของ SYSTEM เช่น `Orch Engine (default)`) ต้องมี task ครบเท่ากับที่จดไว้ในขั้น 2 (บวก `Orch Screen (ui)` ถ้าใส่ `-Screen`) และทุกตัวเป็น `Ready` หรือ `Running`
    - เปิด GUI แถบบนต้องเห็นทุกคิวเป็น `● running`
    - `orch run <job ทดสอบ>` แล้ว `orch runs --limit 5` ต้องเห็น `Succeeded`
    - **(เครื่อง Phase 1)** `orch query` ต้องเห็น Job ครบ และเวลารันถัดไปไม่เปลี่ยน
@@ -739,30 +739,35 @@ orch create backup-copy --type command --command "robocopy C:\Orch\backup \\file
 ทำเมื่อ `orch.db` เสียหาย (เช่น GUI/CLI ขึ้น `database disk image is malformed`) หรือข้อมูลถูกลบไปโดยไม่ตั้งใจ
 ระหว่างที่ restore จะไม่มีงานรัน เปิด **PowerShell แบบ Administrator** แล้วทำตามลำดับ:
 
-1. ปิด task ของ**ทุกคิว**ก่อน เพื่อไม่ให้ trigger ที่ทำซ้ำทุก 5 นาทีเปิด engine ขึ้นมาระหว่างที่ restore:
+1. ปิด task ของ Orch **ทุกตัว** (engine ทุกคิว, `Orch Web` และ `Orch Screen (...)`) เพื่อไม่ให้ trigger ที่ทำซ้ำทุก 5 นาทีเปิดขึ้นมาระหว่างที่ restore
+   และปิดหน้าต่าง GUI ทุกหน้าต่าง:
    ```powershell
-   Get-ScheduledTask 'Orch Engine (*)' | Disable-ScheduledTask
+   Get-ScheduledTask 'Orch *' | Disable-ScheduledTask
    ```
-2. หยุด engine ทุกคิวแบบปลอดภัย (งานที่รันอยู่จะกลับไปเป็น `Pending`):
+2. หยุด engine ทุกคิวแบบปลอดภัย (งานที่รันอยู่จะกลับไปเป็น `Pending`) แล้วหยุดหน้าเว็บและตัวจับภาพ ซึ่งเปิด `orch.db` ค้างไว้เหมือนกัน:
    ```powershell
    orch stop-engine --queue default
    orch stop-engine --queue ui
+   Get-ScheduledTask 'Orch Web', 'Orch Screen (*)' -ErrorAction SilentlyContinue | Stop-ScheduledTask
    ```
    ต้องได้ `engine stopped` หรือ `no running engine` ของทุกคิว
-3. ย้ายไฟล์ DB ปัจจุบันออกไปเก็บไว้ (อย่าลบ เผื่อต้องใช้ตรวจสอบ) ต้องย้ายให้ครบทั้ง 3 ไฟล์ แล้ว copy ไฟล์ backup ที่ต้องการมาแทน:
+3. ย้ายไฟล์ DB ปัจจุบันออกไปเก็บไว้ (อย่าลบ เผื่อต้องใช้ตรวจสอบ) ต้องย้ายให้ครบทุกไฟล์ที่มี แล้ว copy ไฟล์ backup ที่ต้องการมาแทน:
    ```powershell
    cd C:\Orch
    mkdir broken-db
-   Move-Item orch.db, orch.db-wal, orch.db-shm broken-db\ -ErrorAction SilentlyContinue
+   Get-Item orch.db, orch.db-wal, orch.db-shm -ErrorAction SilentlyContinue | Move-Item -Destination broken-db\ -ErrorAction Stop
+   if (Test-Path orch.db) { throw 'orch.db ยังถูกเปิดอยู่: ดูว่าปิด task และ GUI ครบแล้ว' }
    Copy-Item backup\orch-20261025.db orch.db
    ```
-4. ตรวจไฟล์ที่ได้: `orch query` ต้องแสดงงานครบ
-5. เปิด task กลับ แล้วสั่งให้ engine เริ่มทันที:
+   ถ้าขึ้น error ว่าไฟล์ถูกใช้งานอยู่ (`being used by another process`) แปลว่ายังมีโปรแกรมเปิด DB อยู่ ห้ามข้ามขั้นนี้
+4. ตรวจไฟล์ที่ได้: `orch query` ต้องแสดงงานครบ (ถ้า backup มาจาก Orch รุ่นเก่า คำสั่งนี้จะอัปเดตโครงสร้าง DB ให้เอง)
+5. เปิด task กลับ แล้วสั่งให้ engine และหน้าเว็บเริ่มทันที:
    ```powershell
-   Get-ScheduledTask 'Orch Engine (*)' | Enable-ScheduledTask
+   Get-ScheduledTask 'Orch *' | Enable-ScheduledTask
    Start-ScheduledTask 'Orch Engine (default)'
+   Get-ScheduledTask 'Orch Web' -ErrorAction SilentlyContinue | Start-ScheduledTask
    ```
-   engine ของคิว `ui` จะเปิดเองภายใน 5 นาทีถ้า user ของ robot login อยู่ ตรวจว่าทุกคิวทำงานแล้วได้จากแถบบนของ GUI
+   engine ของคิว `ui` และตัวจับภาพจะเปิดเองภายใน 5 นาทีถ้า user ของ robot login อยู่ ตรวจว่าทุกคิวทำงานแล้วได้จากแถบบนของ GUI
 
 ผลของการ restore:
 - ประวัติการรันและการแก้ไขงานที่เกิด**หลังเวลาของ backup จะหายไป** ถ้าสร้างหรือแก้งานหลังจากนั้นต้องทำใหม่
