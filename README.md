@@ -291,7 +291,9 @@ stress test (SPEC §11) เปิด engine 3 คิวพร้อมกัน 
 
 - [x] **ติดตั้ง**: `setup-ui.bat -Screen` ต้องจบด้วย `ตัวจับภาพ : ทำงานอยู่` และ `logs\screen-ui.log` มี `screen helper for queue 'ui' started`
       — ผ่าน 2026-11-29 TEST-PC (อัปเดตจาก Phase 1 ตาม MANUAL §1.3, ffmpeg 9.1 Gyan full build)
-- [ ] **ไม่มี ffmpeg**: ตั้ง `ORCH_FFMPEG` ไปที่ไฟล์ที่ไม่มีอยู่ แล้ว `Start-ScheduledTask 'Orch Screen (ui)'` ต้องเห็น `not started: ORCH_FFMPEG ...` ใน `logs\screen-ui.log`
+- [x] **ไม่มี ffmpeg**: ตั้ง `ORCH_FFMPEG` ไปที่ไฟล์ที่ไม่มีอยู่ แล้ว `Start-ScheduledTask 'Orch Screen (ui)'` ต้องเห็น `not started: ORCH_FFMPEG ...` ใน `logs\screen-ui.log`
+      — ผ่าน 2026-11-29 TEST-PC (ตั้งเป็นตัวแปรของ user ของ robot แทน `/M`): log ขึ้น `not started: ORCH_FFMPEG 'C:\\nope\\ffmpeg.exe' is not a file`
+      task หยุดเอง ไม่มี `ffmpeg.exe` ค้าง engine `ui` ยังรันงานได้ตามปกติ (ไม่มีวิดีโอ) ลบตัวแปรแล้ว `Start-ScheduledTask` ตัวจับภาพกลับมาทำงาน
 - [x] **วิดีโอของงานที่ล้มเหลว**: งานคิว `ui` ที่จบด้วย exit code 1 (เช่น `python -c "import time,sys; time.sleep(20); sys.exit(1)"`) ต้องได้ไฟล์ `videos\run-<id>-1.mp4`
       ที่เปิดด้วย Windows Media Player ได้ และเห็นหน้าจอตลอดช่วงที่งานรัน ส่วนงานที่สำเร็จต้องไม่มีไฟล์เหลือ
       — ผ่านบางส่วน 2026-11-28 TEST-PC (ffmpeg 9.1): engine `ui` + `orch.py screen` ที่รันเองใน session ที่ล็อกอิน (ไม่ผ่าน task)

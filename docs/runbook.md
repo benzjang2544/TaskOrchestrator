@@ -155,7 +155,7 @@ audit เก็บ 1 ปี (`ORCH_AUDIT_DAYS`) เว็บลบแถวท�
 - [ ] ทำตาม MANUAL §9.3 กับบัญชี Cloudflare จริง (UAT) · 2026-11-29 รอ IT ตั้ง Tunnel + Access ตาม `docs/it-request-cloudflare.md`
 - [ ] ติดตั้งตัวจับภาพด้วย `setup-ui.bat -Screen` บนเครื่องจริง บันทึกเวอร์ชันของ ffmpeg ในหัวข้อ 2 และไล่ checklist "Phase 2B" ใน README
       (ข้อที่ทำแล้วบนเครื่อง dev: วิดีโอของงานที่ล้มเหลว, ไฟล์ที่ถูก kill ยังเปิดได้, ภาพสดไม่ค้างเมื่อเว็บอ่านถี่ ๆ, CPU ประมาณ 17%)
-      2026-11-29 TEST-PC: ติดตั้งแล้ว (ffmpeg 9.1 Gyan full build) ผ่าน 3 ข้อใน README เหลือข้อที่ต้องใช้หน้าเว็บ, ไม่มี ffmpeg และ RDP
+      2026-11-29 TEST-PC: ติดตั้งแล้ว (ffmpeg 9.1 Gyan full build) ผ่าน 4 ข้อใน README (รวมกรณีไม่มี ffmpeg) เหลือข้อที่ต้องใช้หน้าเว็บและ RDP
 - [x] จำลองความล้มเหลวของตัวจับภาพหนึ่งครั้ง (`Stop-ScheduledTask 'Orch Screen (ui)'` ระหว่างงานรัน) แล้วเห็นว่าไม่มี ffmpeg ค้างและ task กลับมาเองภายใน 5 นาที
       (2026-11-29 TEST-PC: ffmpeg หายภายใน 1.1 วินาที task กลับมาใน 140 วินาที engine `ui` รันงานจนจบ)
 - [x] เจ้าของระบบตัดสินใจข้อที่ค้างใน `docs/security-check.md` หัวข้อ 8 (2026-11-28 ทำตามคำแนะนำทั้ง 5 ข้อ)
