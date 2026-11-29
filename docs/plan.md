@@ -46,25 +46,23 @@ Orch แจกบน git ภายใต้ Apache-2.0 ให้คนนอก�
 | Build 2A (S1–S5) และ 2B (B1–B5) | ✅ เสร็จ 2026-11-28 | branch `phase2-s1-wip` |
 | รีวิวโค้ดรอบแรกและรอบสอง (4 model) | ✅ แก้แล้ว 2026-11-29 (schema v5) | `docs/changelog.md`, commit `0c6d76a` |
 | Test อัตโนมัติ | ✅ 241 test ผ่าน (skip 1) และ `ORCH_STRESS=1` ผ่าน | `python -m unittest discover -s tests` |
-| Security check | ⏳ ผ่านบางส่วน รอตัดสินใจ 1 ข้อ | `docs/security-check.md` หัวข้อ 8 ข้อ 6 |
+| Security check | ⏳ ผ่านบางส่วน ตัดสินใจครบแล้ว เหลือข้อที่ต้องทำบนเครื่องจริง | `docs/security-check.md` หัวข้อ 8 |
 | ทดสอบบนเครื่องจริงและ UAT | ⏳ ยังไม่เริ่ม | `docs/runbook.md` หัวข้อ 10, checklist ใน README |
 | GATE B, release, closeout | ⏳ รอข้อด้านบน | |
 
 ## รอเจ้าของระบบตัดสินใจ
 
-1. **สิทธิ์อ่าน `orch.db`** (security-check หัวข้อ 8 ข้อ 6): ผู้ใช้ทุกคนบนเครื่องอ่าน output ของงานและอีเมลใน `web_audit` ได้
-   เลือก (ก) ยอมรับ (ข) ให้ Users อ่านได้แค่ไฟล์โปรแกรม หรือ (ค) ย้าย DB ไป `data\` (เปลี่ยน SPEC §2) คำแนะนำ: (ก)
+1. ~~สิทธิ์อ่าน `orch.db`~~ ตัดสินใจแล้ว 2026-11-29: ยอมรับ (ทาง ก, security-check หัวข้อ 8 ข้อ 6)
 2. **push และ merge:** branch `phase2-s1-wip` มี commit ที่ยังไม่ push จะ push เมื่อเจ้าของสั่ง
    และต้องเลือกว่าจะ merge เข้า `main` ด้วย PR หรือ merge ตรง และทำก่อนหรือหลัง UAT
 3. **GATE B:** อนุมัติเปิดใช้จริงหลัง UAT ผ่าน
 
 ## งานที่เหลือ (ตามลำดับ)
 
-1. ตัดสินใจข้อ 1 ด้านบน ถ้าเลือก (ข) หรือ (ค) ต้องแก้โค้ดและ test ก่อนขั้นต่อไป
-2. push branch (เมื่อเจ้าของสั่ง) แล้วแตก zip จาก `package.bat` บนเครื่องจริง
-3. ติดตั้งบนเครื่องจริง: `setup.bat -Web` และ `setup-ui.bat -Screen` บันทึกเวอร์ชันของ ffmpeg ใน runbook หัวข้อ 2
-4. UAT กับ Cloudflare จริงจากมือถือตาม MANUAL §9.3 และไล่ checklist "Phase 2B" และข้อที่ยังไม่ติ๊กใน "Manual test checklist" ของ README
-5. ลอง restore จาก backup หนึ่งครั้ง และจำลองความล้มเหลวของ `Orch Web` และ `Orch Screen (ui)` อย่างละครั้ง (runbook หัวข้อ 10)
-6. กรอกชื่อเจ้าของ ผู้ติดต่อ และที่เก็บ backup ใน runbook หัวข้อ 1 และ 6
-7. GATE B: เจ้าของระบบดูผลข้อ 3–6 แล้วอนุมัติ
-8. Release: merge เข้า `main`, ติด tag, บันทึกใน changelog แล้ว closeout (สรุปงาน, ปิดข้อที่ค้างในเอกสาร)
+1. push branch (เมื่อเจ้าของสั่ง) แล้วแตก zip จาก `package.bat` บนเครื่องจริง
+2. ติดตั้งบนเครื่องจริง: `setup.bat -Web` และ `setup-ui.bat -Screen` บันทึกเวอร์ชันของ ffmpeg ใน runbook หัวข้อ 2
+3. UAT กับ Cloudflare จริงจากมือถือตาม MANUAL §9.3 และไล่ checklist "Phase 2B" และข้อที่ยังไม่ติ๊กใน "Manual test checklist" ของ README
+4. ลอง restore จาก backup หนึ่งครั้ง และจำลองความล้มเหลวของ `Orch Web` และ `Orch Screen (ui)` อย่างละครั้ง (runbook หัวข้อ 10)
+5. กรอกชื่อเจ้าของ ผู้ติดต่อ และที่เก็บ backup ใน runbook หัวข้อ 1 และ 6
+6. GATE B: เจ้าของระบบดูผลข้อ 2–5 แล้วอนุมัติ
+7. Release: merge เข้า `main`, ติด tag, บันทึกใน changelog แล้ว closeout (สรุปงาน, ปิดข้อที่ค้างในเอกสาร)

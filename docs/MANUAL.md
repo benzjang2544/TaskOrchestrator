@@ -560,6 +560,8 @@ engine และหน้าเว็บทำงานต่อตามปก�
   เพราะ engine อ่าน environment ตอนเริ่มเท่านั้น
 - ตัวแปรเฉพาะงานใส่ใน params `env` ได้ แต่ค่าจะถูกเก็บใน DB แบบข้อความธรรมดา
 - `query --json` แสดง params ทั้งหมด ควรจำกัดสิทธิ์การเข้าถึงโฟลเดอร์ Orch
+- ผู้ใช้ทุกคนที่ login เข้าเครื่องอ่าน `orch.db` ได้ (params ของ Job, output ของงาน, อีเมลใน `web_audit`) แม้หน้าเว็บจะซ่อน output จาก viewer
+  **ห้ามเก็บรหัสผ่านใน params ของ Job** ให้ใช้ `env:` และให้เฉพาะคนในทีม login เข้าเครื่อง Orch ได้
 - log ของงาน `http` ตัด query string และ `user:password@` ออกจาก URL แล้ว
 
 ### 10.4 ภาษาไทยและ encoding
