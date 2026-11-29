@@ -65,11 +65,13 @@ Orch แจกบน git ภายใต้ Apache-2.0 ให้คนนอก�
 
 **ต้องรอ IT** (`docs/it-request-cloudflare.md`):
 1. MANUAL §1.3 ส่วน ค: `setx /M`, operator, Remote run ของ Job ทดสอบ, `setup.bat -Web`
-2. UAT ผ่าน Cloudflare จากมือถือ (§9.3 ขั้น 10) และ checklist ของ README ที่ต้องใช้หน้าเว็บ: วิดีโอและหน้าจอสดจากมือถือ, หยุดจับภาพเมื่อปิด, viewer
+2. UAT ผ่าน Cloudflare จากมือถือ (§9.3 ขั้น 10: Google, Hotmail ผ่าน One-time PIN, viewer ยิง request ตรง, ยกเลิกงาน Pending) และ checklist ของ README:
+   วิดีโอและหน้าจอสดจากมือถือ, viewer (ส่วนที่ไม่ต้องใช้ Cloudflare ผ่านแล้ว 2026-11-29 ด้วย Access จำลองบนเครื่อง)
 3. จำลองความล้มเหลวของ `Orch Web` (กลับมาเองภายใน 5 นาทีและตอบ 401) และยิง request ตรงด้วย JWT ของ viewer (security-check หัวข้อ 2)
 
 **ทำได้โดยไม่ต้องรอ IT:**
 4. ~~restore จริงตาม MANUAL §10.6.5~~ ผ่าน 2026-11-29 (ข้อมูลครบ งานหยุดประมาณ 15 วินาที)
+   ~~MANUAL §9.3 ให้ตรงหน้า Cloudflare ปัจจุบันและเพิ่มขั้นทดสอบการล็อกอิน~~ ทำแล้ว 2026-11-29
 5. checklist ที่เหลือของตัวจับภาพ: RDP ที่จอกว้างเป็นเลขคี่, RDP ถูกย่อหรือตัด (กรณีไม่มี ffmpeg ผ่านแล้ว 2026-11-29)
 6. กรอกชื่อเจ้าของ ผู้ติดต่อ และที่เก็บ backup ใน runbook หัวข้อ 1 และ 6
 7. ลบ Job ทดสอบ `uat-*` หลังทดสอบเว็บเสร็จ

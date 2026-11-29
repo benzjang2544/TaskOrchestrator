@@ -13,12 +13,13 @@ Orch (ตัวจัดคิวงานอัตโนมัติ รวม�
 
 ## สิ่งที่ขอให้ IT ทำ
 
+0. **ถ้าบัญชียังไม่เคยใช้ Zero Trust:** เมนู Zero Trust → Overview → **Get started** ตั้งชื่อทีมแล้วเลือกแผน Free
 1. **Hostname:** subdomain บน domain ของบริษัทที่ใช้ DNS ของ Cloudflare เช่น `orch-test.<domain>`
 2. **Tunnel:** เครื่อง `TEST-PC` มี service `cloudflared` แบบ token รันอยู่แล้ว (ของ project อื่น)
    - ถ้า Tunnel นั้นอยู่ในบัญชีของบริษัท ให้เพิ่ม public hostname ในข้อ 1 เข้าไปใน Tunnel นั้น
      โดยตั้ง **Service = HTTP** และ **URL = `127.0.0.1:8765`** ไม่ต้อง restart `cloudflared` และไม่กระทบ hostname อื่น
    - ถ้าไม่ใช่ ให้สร้าง Tunnel ใหม่แล้วติดตั้ง connector บนเครื่องเอง **ไม่ต้องส่ง token ของ Tunnel ให้ผู้ขอ**
-3. **วิธีล็อกอิน:** One-time PIN หรือ Microsoft Entra ID
+3. **วิธีล็อกอิน:** Google และ One-time PIN (และ Microsoft Entra ID ถ้าบริษัทใช้) เมนู Zero Trust → Integrations → Identity providers
 4. **Access application (ต้องทำก่อนหรือพร้อมกับข้อ 2):** Self-hosted ครอบ hostname ในข้อ 1
    ให้ policy แบบ **Allow** ระบุอีเมลรายคน ห้ามใช้ "Everyone"
    - `<อีเมล operator 1>`

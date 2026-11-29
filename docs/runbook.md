@@ -155,7 +155,8 @@ audit เก็บ 1 ปี (`ORCH_AUDIT_DAYS`) เว็บลบแถวท�
 - [x] ลอง restore จาก backup จริงหนึ่งครั้ง (หัวข้อ 6) · 2026-11-29 TEST-PC ตาม MANUAL §10.6.5 ข้อมูลครบ งานหยุดประมาณ 15 วินาที
 - [ ] จำลองความล้มเหลวหนึ่งครั้งแล้วเห็นสัญญาณตามหัวข้อ 3 (เช่น kill `Orch Web` แล้วกลับมาเองภายใน 5 นาที และ `Invoke-WebRequest` ได้ 401 อีกครั้ง)
 - [ ] กรอกชื่อเจ้าของ ผู้ติดต่อ และที่เก็บ backup ในหัวข้อ 1 และ 6
-- [ ] ทำตาม MANUAL §9.3 กับบัญชี Cloudflare จริง (UAT) · 2026-11-29 รอ IT ตั้ง Tunnel + Access ตาม `docs/it-request-cloudflare.md`
+- [ ] ทำตาม MANUAL §9.3 กับบัญชี Cloudflare จริง (UAT) รวมการล็อกอินด้วย Google และ Hotmail ผ่าน One-time PIN และยิง request ตรงในนาม viewer (ขั้น 10)
+      · 2026-11-29 รอ IT ตั้ง Tunnel + Access ตาม `docs/it-request-cloudflare.md` · ส่วนที่ไม่ต้องใช้ Cloudflare ผ่านแล้วด้วย Access จำลอง (README checklist)
 - [ ] ติดตั้งตัวจับภาพด้วย `setup-ui.bat -Screen` บนเครื่องจริง บันทึกเวอร์ชันของ ffmpeg ในหัวข้อ 2 และไล่ checklist "Phase 2B" ใน README
       (ข้อที่ทำแล้วบนเครื่อง dev: วิดีโอของงานที่ล้มเหลว, ไฟล์ที่ถูก kill ยังเปิดได้, ภาพสดไม่ค้างเมื่อเว็บอ่านถี่ ๆ, CPU ประมาณ 17%)
       2026-11-29 TEST-PC: ติดตั้งแล้ว (ffmpeg 9.1 Gyan full build) ผ่าน 4 ข้อใน README (รวมกรณีไม่มี ffmpeg) เหลือข้อที่ต้องใช้หน้าเว็บและ RDP

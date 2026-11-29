@@ -537,8 +537,8 @@ python orch.py engine --queue default       :: หรือ orch_engine.bat defa
 
 ### 9.3 หน้าเว็บจากนอกเครื่อง (Cloudflare Tunnel + Access)
 
-> **Phase 2 ยังไม่ผ่าน UAT:** ขั้นตอนนี้เขียนตามเอกสารของ Cloudflare แต่ยังไม่ได้ลองกับบัญชี Cloudflare จริง
-> ชื่อเมนูในหน้า Cloudflare อาจต่างไปเล็กน้อยตามรุ่นของหน้าเว็บ
+> **Phase 2 ยังไม่ผ่าน UAT:** ขั้นตอนนี้ยังไม่ได้ลองครบกับบัญชี Cloudflare จริง ชื่อเมนูเขียนตามหน้า dashboard ที่เห็นเมื่อ 2026-11-29
+> (Zero Trust รวมอยู่ในเมนูซ้ายของ `dash.cloudflare.com` แล้ว) ถ้าหาเมนูไม่เจอ ให้ใช้ช่อง **Quick search** มุมซ้ายบนพิมพ์ชื่อเมนู
 
 หน้าเว็บของ Orch (`orch.py web`) รับเฉพาะ `127.0.0.1` เครื่องไม่ต้องเปิด port ขาเข้า คนนอกเข้าได้ทางเดียวคือผ่าน Cloudflare Tunnel
 และต้องล็อกอินผ่าน Cloudflare Access ก่อนทุกครั้ง Orch ตรวจ token ของ Access เองอีกชั้น
@@ -546,18 +546,27 @@ python orch.py engine --queue default       :: หรือ orch_engine.bat defa
 
 **สิ่งที่ต้องมี:** บัญชี Cloudflare (Zero Trust แบบฟรีใช้ได้ไม่เกิน 50 คน), domain ที่ใช้ DNS ของ Cloudflare และสิทธิ์ Administrator บนเครื่อง Orch
 
-1. **สร้าง Tunnel:** ใน Zero Trust dashboard ไปที่ **Networks → Tunnels → Create a tunnel** เลือก **Cloudflared** ตั้งชื่อ (เช่น `orch-<ชื่อเครื่อง>`)
+0. **เตรียมบัญชี (ครั้งแรกครั้งเดียว):**
+   - **Domain:** เมนู **Domains** ต้องมี domain ที่จะใช้ (สถานะ Active) ถ้ายังไม่มี ให้ **Add domain** แล้วเปลี่ยน nameserver ของ domain ตามที่ Cloudflare บอก
+     บัญชีที่ไม่มี domain ใช้ Tunnel แบบมีชื่อ (ขั้น 3) ไม่ได้
+   - **Zero Trust:** เมนู **Zero Trust → Overview** ถ้าขึ้นหน้า **Welcome to Cloudflare Zero Trust** แปลว่ายังไม่ได้ตั้ง ให้กด **Get started**
+     ตั้งชื่อทีม (จะได้ Team domain `<ชื่อทีม>.cloudflareaccess.com`) แล้วเลือกแผน **Free** (หน้านี้อาจขอข้อมูลบัตร ผู้มีสิทธิ์จ่ายเงินขององค์กรต้องเป็นคนกรอก)
+   - ถ้าเครื่องมี `cloudflared` ของงานอื่นอยู่แล้ว ให้ดูว่า Tunnel นั้นอยู่ในบัญชีไหน (เมนู **Networking → Tunnels** ของบัญชีนั้นจะเห็นชื่อเครื่องในส่วน connector)
+     ถ้าอยู่ในบัญชีนี้ ข้ามขั้น 1–2 แล้วเพิ่ม hostname ในขั้น 3 ให้ Tunnel เดิมได้เลย ไม่ต้อง restart `cloudflared` และไม่กระทบ hostname อื่น
+1. **สร้าง Tunnel:** เมนู **Networking → Tunnels → Create Tunnel** เลือก **Cloudflared** ตั้งชื่อ (เช่น `orch-<ชื่อเครื่อง>`)
    แล้วเลือก Windows หน้าเว็บจะให้คำสั่ง `cloudflared.exe service install <token>`
 2. **ติดตั้ง `cloudflared` บนเครื่อง Orch:** ดาวน์โหลด `cloudflared-windows-amd64.msi` จากหน้าดาวน์โหลดของ Cloudflare แล้วติดตั้ง
    จากนั้นรันคำสั่งจากขั้น 1 ใน cmd แบบ Administrator **token นี้เป็นความลับ** ห้ามเก็บไว้ในไฟล์ของ Orch, repo หรือ chat
    (Orch ไม่ได้ติดตั้งหรือดูแล `cloudflared` ให้ มันเป็น Windows service ของตัวเอง)
-3. **Public hostname ของ Tunnel:** ตั้ง subdomain เช่น `orch.example.com` ให้ **Service = HTTP** และ **URL = `127.0.0.1:8765`**
-4. **วิธีล็อกอิน:** ที่ **Settings → Authentication → Login methods** เพิ่ม **Google**, **Microsoft Entra ID** และ/หรือ **One-time PIN**
+3. **Public hostname ของ Tunnel:** ในหน้าของ Tunnel แท็บ **Public Hostname** (บางรุ่นชื่อ **Published application routes**) ตั้ง subdomain เช่น `orch.example.com`
+   ให้ **Service = HTTP** และ **URL = `127.0.0.1:8765`** (ทำขั้น 5 ให้เสร็จก่อนหรือทันทีหลังขั้นนี้ เพื่อไม่ให้ hostname เปิดโดยไม่มีหน้าล็อกอิน)
+4. **วิธีล็อกอิน:** เมนู **Zero Trust → Integrations → Identity providers** (รุ่นเก่า: **Settings → Authentication → Login methods**)
+   เพิ่ม **Google**, **Microsoft Entra ID** และ/หรือ **One-time PIN**
    (One-time PIN ส่งรหัสทางอีเมล ใช้ได้กับทุกอีเมลรวมถึง Hotmail/Outlook ส่วนตัว)
-5. **Access application:** ที่ **Access → Applications → Add an application → Self-hosted** ใส่ domain เดียวกับขั้น 3
+5. **Access application:** เมนู **Zero Trust → Access controls → Applications → Add an application → Self-hosted** ใส่ domain เดียวกับขั้น 3
    เลือกวิธีล็อกอินจากขั้น 4 แล้วสร้าง policy แบบ **Allow** ที่ระบุอีเมลของคนที่ให้เข้า (หรือ domain อีเมลของบริษัท)
 6. **คัดลอกค่า 2 ค่า** (ไม่ใช่ความลับ):
-   - **Team domain** เช่น `myteam.cloudflareaccess.com` (ดูที่ **Settings → Custom Pages** หรือ URL ของหน้าล็อกอิน)
+   - **Team domain** เช่น `myteam.cloudflareaccess.com` (ดูที่ **Zero Trust → Settings** หรือจาก URL ของหน้าล็อกอินในขั้น 10)
    - **Application Audience (AUD) Tag** ของ application ในขั้น 5 (หน้า Overview ของ application)
 7. **ตั้งค่าบนเครื่อง Orch** (cmd แบบ Administrator; ต้องเป็น `/M` เพราะหน้าเว็บรันในนาม SYSTEM):
    ```cmd
@@ -574,7 +583,14 @@ python orch.py engine --queue default       :: หรือ orch_engine.bat defa
     - เปิด `https://orch.example.com` ใน **หน้าต่าง Incognito** ต้องเจอหน้าล็อกอินของ Cloudflare ก่อน ถ้าเห็นหน้า Orch ทันทีแปลว่าขั้น 5 ผิด ให้ปิด Tunnel ก่อนแก้
     - ล็อกอินด้วยอีเมลที่ไม่อยู่ใน policy ต้องเข้าไม่ได้
     - ล็อกอินด้วยอีเมลของ operator ต้องเห็นชื่อของตัวเองมุมบน และกด **รันเดี๋ยวนี้** ได้ จากนั้น `python orch.py web-user audit` ต้องมีบรรทัดของคำสั่งนั้น
-    - ล็อกอินด้วยอีเมลที่ผ่าน Access แต่ไม่ได้เป็น operator ต้องกดปุ่มไม่ได้
+    - ล็อกอินด้วยอีเมลที่ผ่าน Access แต่ไม่ได้เป็น operator ต้องกดปุ่มไม่ได้ และไม่เห็นแท็บหน้าจอสดกับวิดีโอ
+    - **ยิง request ตรงในนาม viewer:** ล็อกอินเป็น viewer แล้วเปิด Console ของเบราว์เซอร์ (F12) พิมพ์
+      `fetch('/api/jobs/<ชื่อ job>/run', {method: 'POST', headers: {'X-Orch-Request': '1'}}).then(r => r.status)` ต้องได้ `403`
+    - operator ยกเลิกงานที่ยัง Pending ได้ (เช่น pause คิวด้วย `orch pause --queue <คิว>` ก่อนสั่งรัน แล้วกด **ยกเลิกงาน**) สถานะในเครื่องต้องเป็น `Cancelled`
+      แล้ว `orch resume --queue <คิว>`
+    - **วิธีล็อกอิน (ตามที่ตัดสินใจไว้ใน req §8):** ลองล็อกอินด้วย Google และด้วยอีเมล Hotmail/Outlook ส่วนตัวผ่าน One-time PIN อย่างละครั้ง
+      ถ้าองค์กรใช้ Microsoft Entra ID ให้ลองด้วยบัญชีบริษัทหนึ่งครั้ง
+    - ทำจากมือถือที่ปิด Wi-Fi ของบริษัท (ใช้เน็ตมือถือ) เพื่อยืนยันว่าเข้าจากนอกเครือข่ายได้
 
 **ถ้ามีปัญหา:** ดู `C:\Orch\logs\web.log` (บันทึก method, path, status และอีเมล ไม่บันทึก token)
 - `401 not signed in: ...` ทุก request: ค่า `ORCH_WEB_AUD` หรือ `ORCH_WEB_TEAM` ไม่ตรงกับ application ในขั้น 5–6
