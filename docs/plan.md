@@ -60,7 +60,7 @@ Orch แจกบน git ภายใต้ Apache-2.0 ให้คนนอก�
 ## งานที่เหลือ (ตามลำดับ)
 
 1. push branch (เมื่อเจ้าของสั่ง) แล้วแตก zip จาก `package.bat` บนเครื่องจริง
-2. ติดตั้งบนเครื่องจริง: `setup.bat -Web` และ `setup-ui.bat -Screen` บันทึกเวอร์ชันของ ffmpeg ใน runbook หัวข้อ 2
+2. ติดตั้งบนเครื่องจริงตาม MANUAL §1.3: ส่วน ก–ข (ตัวหลัก, `setup-ui.bat -Screen`, ตรวจงานเดิม) แล้วส่วน ค (Cloudflare, `setup.bat -Web`) บันทึกเวอร์ชันของ ffmpeg ใน runbook หัวข้อ 2
 3. UAT กับ Cloudflare จริงจากมือถือตาม MANUAL §9.3 และไล่ checklist "Phase 2B" และข้อที่ยังไม่ติ๊กใน "Manual test checklist" ของ README
 4. ลอง restore จาก backup หนึ่งครั้ง และจำลองความล้มเหลวของ `Orch Web` และ `Orch Screen (ui)` อย่างละครั้ง (runbook หัวข้อ 10)
 5. กรอกชื่อเจ้าของ ผู้ติดต่อ และที่เก็บ backup ใน runbook หัวข้อ 1 และ 6
