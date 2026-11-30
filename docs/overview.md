@@ -96,6 +96,40 @@ flowchart LR
 - เว็บ GUI CLI และ helper ไม่สั่ง engine ตรงๆ แต่เขียนลง DB แล้ว engine มาหยิบเอง (รวมถึง `stop-engine`)
 - กฎธุรกิจอยู่ใน `orch.py` ส่วน `orch_web.py` และ `orch_gui.py` ทำแค่หน้าจอและการตรวจสิทธิ์
 
+## เขียนด้วยภาษาอะไร และเชื่อมกับส่วนอื่นอย่างไร
+
+แกนหลักเป็น Python ล้วน (3.10 ขึ้นไป ใช้แค่ไลบรารีที่ติดมากับ Python) ภาษาอื่นใช้เฉพาะจุดที่ Windows หรือเบราว์เซอร์บังคับ
+
+### ส่วนประกอบและภาษา
+
+| ส่วน | ภาษา / เครื่องมือ | ไฟล์ | หน้าที่ |
+|---|---|---|---|
+| Core + Engine + CLI | Python (stdlib) | `orch.py` | กฎทั้งหมด: Job, คิว, schedule, รันงาน, retry, สิทธิ์เว็บ, screen helper, คำสั่ง CLI |
+| ฐานข้อมูล | SQLite + SQL (โมดูล `sqlite3`) | `orch.db` | เก็บทุกอย่าง schema v5 อัปเกรดเองตอนเปิด |
+| GUI | Python + tkinter | `orch_gui.py` | หน้าจอบนเครื่อง สร้าง แก้ ดู Job และ run |
+| Web server | Python `http.server` | `orch_web.py` | API แบบ JSON, ตรวจ JWT (RSA เขียนเอง), ส่งวิดีโอและภาพสด |
+| หน้าเว็บ | HTML + CSS + JavaScript ล้วน (ไม่มี framework) | ฝังใน `orch_web.py` | หน้าภาพรวม / งาน / สั่งรัน ไม่โหลดอะไรจาก CDN |
+| ติดตั้ง / ถอน | PowerShell 5.1 + Batch | `setup.ps1`, `uninstall.ps1`, `*.bat` | copy ไฟล์ ตั้งสิทธิ์โฟลเดอร์ แล้วเรียกคำสั่งของ `orch.py` เท่านั้น |
+| Backup | Python | `tools/backup_db.py` | สำรอง DB ขณะใช้งานด้วย SQLite backup API รันเป็น Job ทุกคืน |
+| Test | Python `unittest` | `tests/` | 241 test รวม stress test ที่รันหลาย process พร้อมกัน |
+
+### เชื่อมกับระบบอื่นอย่างไร
+
+| เชื่อมกับ | ผ่านทาง | รายละเอียด |
+|---|---|---|
+| Windows Task Scheduler | PowerShell `Register-ScheduledTask` | `install-startup` สร้างสคริปต์ให้ task เปิด `pythonw.exe orch.py engine` ตอนบูตหรือล็อกอิน และเปิดซ้ำทุก 5 นาที |
+| โปรแกรม / สคริปต์ของงาน | child process (`subprocess`) | command ผ่าน shell, PowerShell `-File` หรือ `-Command`, Python ด้วย interpreter ตัวเดียวกับ Orch, อ่าน stdout เก็บเป็น log |
+| UiPath | Job แบบ command | เรียก `UiRobot.exe execute --process-name ...` ซึ่งรอจน robot ทำเสร็จ exit code บอกผล (MANUAL §4.7) |
+| SQL Server / ฐานข้อมูลอื่น | ODBC ด้วย `pyodbc` (ลงเพิ่มเฉพาะถ้าใช้) | รันใน process แยก `orch.py _exec sql` ค่าตั้งส่งทาง env `ORCH_PARAMS` ไม่ใส่ใน command line |
+| API ภายนอก | HTTP/HTTPS ด้วย `urllib` | Job แบบ http กำหนด method, header, body และ status ที่คาดหวัง (เช่น 2xx) ได้ |
+| Windows API | `ctypes` เรียก kernel32 | Job Object เก็บทุก process ของงานไว้ฆ่าพร้อมกัน, เช็กว่า helper อยู่ใน session ที่มีหน้าจอ |
+| ffmpeg | child process ใน Job Object (ตายตาม helper) | จับจอด้วย gdigrab เป็น MP4 (H.264) และ JPEG ภาพสด สั่งหยุดด้วยการส่ง `q` ทาง stdin |
+| Cloudflare | `cloudflared` (Tunnel) + HTTPS | Tunnel ส่งต่อเข้า `http://127.0.0.1:8765` · เว็บดึง public key จาก `https://<team>/cdn-cgi/access/certs` มาตรวจ JWT · Orch ไม่ติดตั้ง cloudflared ให้ |
+| เบราว์เซอร์ / มือถือ | HTTP JSON API | `/api/state`, `/api/runs/<id>/logs`, POST `/api/jobs/<name>/run` และ `/api/runs/<id>/cancel`, วิดีโอแบบ Range, ภาพสด `/api/screen/<queue>` |
+| สคริปต์ PowerShell ของทีม | CLI `orch.py` + `--json` | คำสั่งคล้าย `schtasks` ผลแบบ JSON ให้สคริปต์อ่านต่อได้ exit code 2 = ผิดพลาด, 3 = engine ของคิวนี้ทำงานอยู่แล้ว |
+
+ค่าตั้งส่งผ่าน environment variable: `ORCH_DB` (ที่อยู่ DB), `ORCH_WEB_TEAM` และ `ORCH_WEB_AUD` (Cloudflare Access), `ORCH_FFMPEG`, `ORCH_WEB_SITES` (F6), `ORCH_VIDEO_DAYS`, `ORCH_AUDIT_DAYS`
+
 ## Flow การทำงาน
 
 ### งานหนึ่งรอบ ตั้งแต่ถึงเวลาจนจบ
@@ -187,4 +221,5 @@ flowchart LR
 
 | วันที่ | เปลี่ยนอะไร |
 |---|---|
+| 2026-11-30 | เพิ่มหัวข้อภาษาที่ใช้เขียนแต่ละส่วน และการเชื่อมต่อกับระบบอื่น (ตรวจกับโค้ดแล้ว) |
 | 2026-11-30 | สร้างเอกสารนี้ รวมข้อมูลจาก 4 หน้าเก่าของ Orch และตรวจกับโค้ดบน `phase2-s1-wip` / `phase2-web-sites` |
