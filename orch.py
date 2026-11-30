@@ -938,6 +938,36 @@ def audit_days() -> int:
     return int(raw)
 
 
+WEB_SITES_MAX = 20
+_SITE_URL = re.compile(r"https://((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)"
+                       r"(?::([0-9]{1,5}))?/?")
+
+
+def web_sites() -> list[dict]:
+    """The machine switcher of the web page (F6): ORCH_WEB_SITES = "Name=https://host;Name2=https://host2".
+    Only https://host[:port] links: the page navigates to them, so no path, query or user:password."""
+    raw = os.environ.get("ORCH_WEB_SITES", "").strip()
+    sites, hosts = [], set()
+    for part in filter(None, (p.strip() for p in raw.split(";"))):
+        name, eq, url = (s.strip() for s in part.partition("="))
+        if not eq:
+            raise OrchError(f"ORCH_WEB_SITES: {part[:60]!r} must be Name=https://host")
+        if not 1 <= len(name) <= 40 or not name.isprintable():
+            raise OrchError(f"ORCH_WEB_SITES: a machine name must be 1-40 printable characters, got {name[:60]!r}")
+        m = _SITE_URL.fullmatch(url.lower())
+        if not m or (m.group(2) and not 1 <= int(m.group(2)) <= 65535):
+            raise OrchError(f"ORCH_WEB_SITES: {name}'s link must be https://host or https://host:port only,"
+                            f" got {url[:80]!r}")
+        site = {"name": name, "url": "https://" + m.group(1) + (":" + m.group(2) if m.group(2) else "")}
+        if name in {s["name"] for s in sites} or site["url"] in hosts:
+            raise OrchError(f"ORCH_WEB_SITES: {name} or its link is listed twice")
+        hosts.add(site["url"])
+        sites.append(site)
+        if len(sites) > WEB_SITES_MAX:
+            raise OrchError(f"ORCH_WEB_SITES: at most {WEB_SITES_MAX} machines")
+    return sites
+
+
 def prune_web_audit(con, days: int, now: dt.datetime | None = None) -> int:
     """Delete web_audit rows older than `days` (they hold e-mail addresses: owner decision 2026-11-28 keeps
     them a year by default). Returns rows deleted."""
