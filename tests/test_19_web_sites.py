@@ -1,6 +1,8 @@
 """F6 (req section 10, design section 12): ORCH_WEB_SITES machine switcher."""
 import json
 import os
+import shutil
+import subprocess
 import threading
 import unittest
 import urllib.error
@@ -35,6 +37,10 @@ class TestWebSitesSetting(unittest.TestCase):
         self.assertEqual(sites_from(" SRV-1 = HTTPS://Orch1.Example.com/ ; เครื่องบัญชี=https://orch2.example.com:8443;"),
                          [{"name": "SRV-1", "url": "https://orch1.example.com"},
                           {"name": "เครื่องบัญชี", "url": "https://orch2.example.com:8443"}])
+        # the port in the form the browser uses (location.host): no default 443, no leading zeros; IPv4 is fine
+        self.assertEqual([s["url"] for s in sites_from("A=https://a.example.com:443;B=https://b.example.com:08443;"
+                                                        "C=https://10.0.0.5:8443")],
+                         ["https://a.example.com", "https://b.example.com:8443", "https://10.0.0.5:8443"])
 
     def test_bad_values_are_refused_with_the_reason(self):
         bad = {
@@ -52,6 +58,13 @@ class TestWebSitesSetting(unittest.TestCase):
             ("x" * 41) + "=https://orch1.example.com": "name",
             "A=https://orch1.example.com;A=https://orch2.example.com": "twice",
             "A=https://orch1.example.com;B=https://ORCH1.example.com/": "twice",
+            "A=https://orch1.example.com;B=https://orch1.example.com:443": "twice",   # the same origin
+            "SRV=https://orch1.example.com;srv=https://orch2.example.com": "twice",   # names that look the same
+            # hosts the browser's URL parser rejects (a last label that is a number is read as IPv4)
+            "SRV-1=https://orch.123": "https://",
+            "SRV-1=https://999.999.999.999": "https://",
+            "SRV-1=https://srv.0x1": "https://",
+            "SRV-1=https://" + ".".join(["a" * 60] * 5) + ".com": "https://",       # host over 253 characters
             ";".join(f"S{i}=https://s{i}.example.com" for i in range(orch.WEB_SITES_MAX + 1)): "at most",
         }
         for raw, why in bad.items():
@@ -101,9 +114,21 @@ class TestPage(unittest.TestCase):
     def test_switcher_markup_and_script(self):
         self.assertIn('id="site"', orch_web.INDEX_HTML)
         js = orch_web.APP_JS
-        self.assertIn("location.assign", js)
         self.assertIn('startsWith("https://")', js)  # the page checks the scheme again before leaving
+        self.assertIn('"pageshow"', js)  # back from the bfcache: the menu shows this machine again
         self.assertNotIn("innerHTML", js)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed (used to check links like a browser)")
+    def test_browser_reads_every_accepted_link_as_given(self):
+        # The page compares new URL(link).host with location.host: every link web_sites() accepts must parse
+        # in a browser's URL parser and come back unchanged as its origin, or the menu breaks or shows dead entries.
+        links = [s["url"] for s in sites_from(
+            "A=https://orch1.example.com/;B=HTTPS://X.Example.com:443;C=https://b.example.com:08443;"
+            "D=https://10.0.0.5:8443;E=https://a-b.c-d.example;F=https://localhost;G=https://srv1")]
+        r = subprocess.run(["node", "-e", "for (const u of JSON.parse(process.argv[1])) console.log(new URL(u).origin)",
+                            json.dumps(links)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), links)
 
 
 class TestWebCliRefusesBadSites(DBTestCase):

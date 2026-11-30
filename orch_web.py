@@ -219,7 +219,7 @@ def _job_info(job: dict) -> dict:
             "description": job["description"]}
 
 
-def state(con, email: str, role: str, mode: str, sites=()) -> dict:
+def state(con, email: str, role: str, mode: str, sites) -> dict:
     active = orch.list_runs(con, status="Running", limit=200) + orch.list_runs(con, status="Pending", limit=200)
     s = {
         "now": orch.now_str(),
@@ -1245,23 +1245,28 @@ function toast(msg, bad) {
 }
 
 // ---- machine switcher (F6): links to the other Orch machines of the company, from ORCH_WEB_SITES ----
-let sitesSig = null;
+let sitesSig = null, siteHere = "";
+const hostOf = (url) => { try { return new URL(url).host; } catch (e) { return null; } };
 function renderSites() {
-  const sites = S.data.sites || [], sig = JSON.stringify(sites);
+  const sites = (S.data.sites || []).filter((s) => s.url.startsWith("https://") && hostOf(s.url)), sig = JSON.stringify(sites);
   if (sig === sitesSig) return;  // rebuilt only when the list changes, so an open dropdown survives a refresh
   sitesSig = sig;
   const sel = $("site");
   sel.closest(".site").hidden = !sites.length;
-  if (!sites.length) return;
-  const here = sites.findIndex((s) => new URL(s.url).host === location.host);
-  fill(sel, here < 0 ? h("option", { value: "" }, "เครื่องนี้ (" + location.host + ")") : null,
-    sites.map((s, i) => h("option", { value: s.url, selected: i === here }, s.name)));
+  const here = sites.find((s) => hostOf(s.url) === location.host);
+  siteHere = here ? here.url : "";
+  fill(sel, here ? null : h("option", { value: "" }, "เครื่องนี้ (" + location.host + ")"),
+    sites.map((s) => h("option", { value: s.url }, s.name)));
+  sel.value = siteHere;
 }
 function goSite(e) {
   const url = e.target.value;
-  if (!url.startsWith("https://") || new URL(url).host === location.host) return;
+  e.target.value = siteHere;  // the menu keeps naming this machine until the other page has loaded
+  if (!url.startsWith("https://") || hostOf(url) === location.host) return;
   location.assign(url + "/" + location.hash);
 }
+// Back from the bfcache restores the page as it was when it left: show this machine in the menu again.
+window.addEventListener("pageshow", (e) => { if (e.persisted && S.data) { sitesSig = null; renderSites(); } });
 
 // ---- render ----
 function renderChrome() {
