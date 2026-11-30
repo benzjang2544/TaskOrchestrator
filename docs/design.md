@@ -336,3 +336,31 @@ x264 รอ lookahead ประมาณ 8 วินาที, keyframe ห่�
 - ปิดเว็บ: `Unregister-ScheduledTask 'Orch Web'` แล้วปิด Tunnel หรือ Access app ใน Cloudflare ซึ่ง engine ไม่ได้รับผลกระทบ
 - กลับไปใช้โค้ดเก่า: `orch.py` รุ่นก่อนยังเปิด DB v3 ได้ (คอลัมน์และตารางที่เพิ่มมาจะถูกมองข้าม)
 - กลับไปใช้ DB เก่า: restore จาก backup ที่ทำก่อน migrate
+
+## 12. F6 เมนูสลับเครื่อง (2026-11-30, req §10)
+
+**Data shape:** ไม่แก้ schema และไม่แก้ engine ค่าตั้งอยู่ใน environment ของเครื่อง
+
+- `orch.web_sites() -> list[dict]` อ่าน `ORCH_WEB_SITES` คั่นแต่ละเครื่องด้วย `;` และชื่อกับ URL ด้วย `=` คืน `[{"name", "url"}]`
+  (ว่าง = `[]`) ตรวจที่ขอบ: ชื่อ 1–40 ตัวอักษร ไม่มีตัวควบคุม, URL ต้องเป็น `https://<host>[:port][/]` เท่านั้น
+  (ไม่มี path, query, fragment, user:password), ชื่อและ host ห้ามซ้ำ, ไม่เกิน `WEB_SITES_MAX` (20) ผิดข้อไหน = `OrchError` ระบุข้อนั้น
+- `orch_web.serve()` เรียก `web_sites()` ก่อนเปิด port แบบเดียวกับ `audit_days()` ค่าผิด = exit 2 engine ไม่ได้รับผล
+- `make_server(..., sites=())` เก็บรายชื่อไว้ใน handler, `/api/state` มี `"sites"` ทุก role ทุกโหมด
+- หน้าเว็บ: `<select id="site">` ใน topbar สร้างใหม่เฉพาะเมื่อรายชื่อเปลี่ยน (dropdown ที่เปิดอยู่จะไม่หลุดตอน refresh)
+  เลือกเครื่องที่ host ตรงกับ `location.host` ไว้ ถ้าไม่ตรงกับเครื่องไหนเพิ่มตัวเลือก "เครื่องนี้" กดเลือกแล้ว `location.assign(url + "/" + location.hash)`
+  และตรวจซ้ำในหน้าเว็บว่า URL ขึ้นต้นด้วย `https://` ก่อนเปลี่ยนหน้า
+
+**ความปลอดภัย:** ไม่เปลี่ยน CSP, CORP, การตรวจ Origin/Host หรือ JWT ไม่มีการดึงข้อมูลข้ามเครื่อง
+รายชื่อมาจากผู้ดูแลเครื่อง (`setx /M`) ไม่ได้มาจาก request จึงไม่มี open redirect และการบังคับ `https://` กัน `javascript:` URL
+ชื่อเครื่องแสดงด้วย `textContent` ตามกติกาเดิม
+
+**Access:** ใช้ Access application เดียวครอบทุก hostname (ทุกเครื่องใช้ AUD เดียวกัน) หรือแยก application ก็ได้
+ถ้าแยก ผู้ใช้อาจต้องผ่านหน้า Access อีกครั้งตอนสลับ (ยังต้องยืนยันใน UAT)
+
+**ทางเลือกที่ไม่เลือก:** URL เดียวแยก path และเว็บกลาง (Hub) ดู `docs/plan.md`
+
+**Rollback:** ลบ `ORCH_WEB_SITES` (`reg delete` หรือ `setx /M ORCH_WEB_SITES ""`) แล้ว restart task `Orch Web` เมนูหายไป
+หรือกลับไปใช้โค้ดก่อนหน้า โค้ดเก่าไม่อ่านค่านี้จึงไม่มีผล
+
+**แผน test:** unit ของ `web_sites()` (ค่าถูก/ผิดทุกกรณี), `/api/state` ผ่าน HTTP จริงทั้ง local และ access mode (viewer/operator),
+CLI `orch.py web` ค่าผิด = exit 2, กติกาหน้าเว็บ (`node --check`, ไม่มี `innerHTML`), เปิดในเบราว์เซอร์จริงสองเครื่องจำลอง (2 port) ที่ 1280 px และ 390 px
