@@ -179,14 +179,37 @@ python orch.py create legacy --type command --params "{\"command\": \"C:/old/run
 - งานถัดไปในคิวเริ่มทั้งที่ robot ยังทำงานอยู่
 - retry, timeout และ `--after` ใช้ไม่ได้
 
-ให้เรียก `UiRobot.exe execute` แทน คำสั่งนี้รอ robot ทำจนเสร็จ แล้วพิมพ์ output arguments ของ workflow เป็น JSON (เช่น `{}`):
+ให้เรียก `UiRobot.exe execute` แทน คำสั่งนี้รอ robot ทำจนเสร็จ แล้วพิมพ์ output arguments ของ workflow เป็น JSON (เช่น `{}`)
+
+**ขั้นที่ 1: หาตำแหน่ง `UiRobot.exe` บนเครื่องที่จะรันงานก่อนทุกครั้ง** ตำแหน่งขึ้นกับวิธีติดตั้ง UiPath ของเครื่องนั้น:
+
+| วิธีติดตั้ง UiPath | ตำแหน่งของ `UiRobot.exe` |
+|---|---|
+| ทั้งเครื่อง (per-machine) | `C:\Program Files\UiPath\Studio\UiRobot.exe` |
+| เฉพาะผู้ใช้ (per-user) | `C:\Users\<ชื่อผู้ใช้>\AppData\Local\Programs\UiPath\Studio\UiRobot.exe` |
+
+```cmd
+where /r "C:\Program Files" UiRobot.exe
+where /r "%LOCALAPPDATA%\Programs" UiRobot.exe
+```
+ใช้ path ที่ `where` เจอ **แบบเต็ม** ในคำสั่งของ Job
+
+> **อย่าใช้ `%LOCALAPPDATA%` หรือ `%USERPROFILE%` ในคำสั่งของ Job:** ค่าพวกนี้แปลตามบัญชีที่รัน engine ไม่ใช่บัญชีที่ติดตั้ง UiPath
+> engine ที่รันเป็น SYSTEM จะได้ `C:\Windows\System32\config\systemprofile\...` และบนเครื่องที่ติดตั้ง UiPath แบบทั้งเครื่อง
+> path แบบ per-user ไม่มีอยู่จริง ทั้งสองกรณีงานจะ Failed ด้วยข้อความของ cmd เช่น `is not recognized as an internal or external command`
+> หรือ `The system cannot find the path specified` (พบจริง 2026-11-30 บนเครื่องที่ติดตั้ง UiPath ไว้ที่ `C:\Program Files`)
+
+**ขั้นที่ 2: สร้าง Job** (ตัวอย่างนี้ใช้เครื่องที่ติดตั้ง UiPath ทั้งเครื่อง path มีช่องว่างจึงต้องครอบด้วย `\"`):
 ```cmd
 python orch.py create rpa-sort --type command --queue ui --timeout 600 --retry 0 ^
-    --command "\"%LOCALAPPDATA%\Programs\UiPath\Studio\UiRobot.exe\" execute --process-name \"ชื่อ process\""
+    --command "\"C:\Program Files\UiPath\Studio\UiRobot.exe\" execute --process-name \"ชื่อ process\""
 ```
+- ชื่อ process ภาษาไทยพิมพ์ใน cmd ได้ตรง ๆ หรือจะสร้างและแก้ Job ใน GUI แทนก็ได้
+- `--cwd` (Working directory) ต้องเป็นโฟลเดอร์ที่มีอยู่จริงบนเครื่องนั้น ถ้าไม่มี งานจะ error ตั้งแต่เริ่ม (`The directory name is invalid`)
+  `UiRobot.exe execute --process-name` ไม่ได้ใช้ค่านี้ จึงเว้นว่างไว้ได้
+- ถ้า path ผิด แก้ได้ด้วย `orch change <job> --command "..."` หรือแก้ช่อง Command ใน GUI แล้วทดสอบด้วย `orch run <job>` และ `orch logs <เลข run>`
 - `--process-name` ใช้ชื่อเดียวกับที่เห็นใน UiPath Assistant หรือจะใช้ `--package-id <id>`, `--file <x.nupkg>` แทนก็ได้
 - ส่งค่าเข้า workflow ได้ด้วย `--input "{\"arg\": 1}"`
-- ตำแหน่งของ `UiRobot.exe` ขึ้นกับวิธีติดตั้ง UiPath ให้ตรวจดูก่อน (เครื่องที่ติดตั้ง Studio แบบ per-user อยู่ที่ `%LOCALAPPDATA%\Programs\UiPath\Studio\`)
 - งานที่ต้องใช้หน้าจอต้องอยู่คิว `ui` เท่านั้น (ดู [9.2](#92-ตั้งให้-engine-เปิดเองตอนเปิดเครื่อง-แนะนำสำหรับเครื่องที่ใช้งานจริง))
 
 > **ข้อจำกัด: Cancel และ timeout หยุด robot ไม่ได้**
@@ -557,7 +580,8 @@ python <โฟลเดอร์ที่แตก zip>\Orch\tools\backup_db.py 
 ```
 
 ถ้าจะย้ายไปเครื่องใหม่ ให้ติดตั้ง Orch บนเครื่องใหม่ก่อน แล้ว restore ตามข้อ 10.6.5 โดยใช้ไฟล์ backup จากเครื่องเดิม
-path ในงาน (เช่น ตำแหน่งสคริปต์หรือ `UiRobot.exe`) ต้องมีอยู่จริงบนเครื่องใหม่ด้วย
+path ในงาน (เช่น ตำแหน่งสคริปต์หรือ `UiRobot.exe`) และ Working directory ต้องมีอยู่จริงบนเครื่องใหม่ด้วย
+เครื่องใหม่อาจติดตั้ง UiPath คนละแบบหรือใช้ชื่อผู้ใช้คนละชื่อ ให้ตรวจตาม [4.7](#47-งาน-uipath-และ-rpa-อื่น-ๆ) ขั้นที่ 1 แล้วแก้ทุก Job ด้วย `orch change`
 
 ## 11. ใช้งานจาก PowerShell
 
