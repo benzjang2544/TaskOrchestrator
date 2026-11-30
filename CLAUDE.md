@@ -18,6 +18,9 @@ python orch.py init                                   # create DB (default ./orc
 python orch.py engine --queue default                 # run one queue's engine
 python orch.py stop-engine --queue default            # graceful stop via the DB (works for pythonw/boot engines)
 python orch_gui.py                                    # GUI
+python orch.py web --no-auth                          # web page on 127.0.0.1:8765, view only (no Cloudflare needed)
+python orch.py web-user operator EMAIL                # web roles: operator/viewer/remove/list/audit
+python orch.py screen --queue ui                      # screen helper (signed-in session, needs ffmpeg): videos + live view
 python orch.py install-startup --queue default --trigger boot   # prints the Register-ScheduledTask script (--apply runs it)
 setup.bat [-InstallDir C:\Orch] [-Queue Q -Trigger boot|logon] [-User U]   # one-click install/update (UAC); uninstall.bat keeps data
 setup-ui.bat                                          # = setup.bat -Queue ui -Trigger logon (task for the signed-in user)
@@ -30,7 +33,7 @@ cd tests && python -m unittest test_08_engine.TestEngine.test_graceful_shutdown_
 `start_orch.bat` / `orch_engine.bat` / `orch_gui.bat` / `orch.bat` are end-user launchers. Keep them
 ASCII with CRLF line endings, and `setup.ps1` / `uninstall.ps1` UTF-8 **with BOM** + CRLF (PowerShell 5.1 reads BOM-less
 files as ANSI, which garbles their Thai messages); `test_11_install` checks both. The installer scripts must only call `orch.py`
-verbs (`init`, `stop-engine`, `install-startup --apply`) and contain no Orch logic of their own. The user-facing docs are in Thai: `README.md`,
+verbs (`init`, `stop-engine`, `install-startup --apply`, incl. `--web` / `--screen`) and contain no Orch logic of their own. The user-facing docs are in Thai: `README.md`,
 `docs/MANUAL.md` (usage/config) and `docs/TECHNICAL.md` (internals, constants, exit codes, deviations from SPEC).
 Update them when behavior, flags or constants change.
 
@@ -79,6 +82,29 @@ block Winsock make them fail.
   so a SYSTEM/boot engine uses the same DB. Besides the boot/logon trigger, a second trigger repeats every
   `ENGINE_RELAUNCH_MIN` (5) minutes to relaunch a dead engine (IgnoreNew + engine lock make that harmless).
 - **CLI**: argparse verbs mirror `schtasks`; `OrchError` → exit code 2; engine lock held → exit code 3; lock lost while running → exit code 4.
+- **Web rules** (schema v3–v5: `job_def.remote_run`, `web_user`, `web_audit`, `screen_helper`, `screen_watcher`): `web_role`,
+  `web_enqueue` / `web_cancel` (operator only, `remote_run` jobs only, audit in the same `tx`), `web_logs` (viewers get no
+  `OUT` lines), `screen_watch`, `web_video`. Denials go through `_require_operator`, which audits at most once per
+  `DENIED_AUDIT_EVERY` and `DENIED_AUDIT_MAX` per email. `audit_days()` / `prune_web_audit()` keep `web_audit`
+  `ORCH_AUDIT_DAYS` (365). Typed errors `NotFound` / `PermissionDenied` (subclasses of `OrchError`) map to 404/403 in the web.
+- **Screen helper** (`run_screen_helper`, verb `screen`, task `Orch Screen (<queue>)` at logon): one per queue
+  (`screen_helper` row + heartbeat, exit 3 if taken), refuses session 0 and a missing ffmpeg. `ScreenRecorder` records
+  each Running run with ffmpeg gdigrab into `videos/run-<id>-<n>.rec.mp4` (fragmented MP4, so a killed recording still
+  plays); `settle_videos` keeps it as `.mp4` only for Failed/Dead, `expire_videos` deletes after `ORCH_VIDEO_DAYS` (7).
+  `LiveView` writes `screen/<queue>.jpg` only while an operator watches (`watch_until`) and the queue has a Running run.
+  ffmpeg runs in a `WinJob(kill_on_close=True)` so it dies with the helper. The engine knows nothing about the helper.
+
+## Web (orch_web.py)
+
+`python orch.py web` (stdlib `http.server`, task `Orch Web` as SYSTEM at boot). Like the GUI it only calls `orch.py`
+functions; the page (HTML/CSS/JS) is embedded in the file, so nothing loads from a CDN.
+- Access mode (default): every request needs a Cloudflare Access JWT (`Cf-Access-Jwt-Assertion` or the
+  `CF_Authorization` cookie) verified by `AccessVerifier` (RS256 in pure Python, `aud`/`iss`/`exp`, keys cached);
+  needs `ORCH_WEB_TEAM` + `ORCH_WEB_AUD` or it exits 2. The plain email header is never trusted.
+  `--no-auth` = everyone a viewer, every POST 403, and on loopback the Host must name this machine (DNS rebinding).
+- POSTs need `X-Orch-Request: 1` and a matching Origin (CSRF). Headers: CSP `default-src 'self'`, CORP same-origin,
+  no-store. The page never uses `innerHTML`; every server value goes in as text. `/api/state` never sends job params.
+- Operators only: `/api/screen/<queue>` (the request itself turns capture on) and `/api/runs/<id>/video` (Range support).
 
 ## GUI (orch_gui.py)
 
