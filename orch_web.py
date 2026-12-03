@@ -219,7 +219,7 @@ def _job_info(job: dict) -> dict:
             "description": job["description"]}
 
 
-def state(con, email: str, role: str, mode: str) -> dict:
+def state(con, email: str, role: str, mode: str, sites) -> dict:
     active = orch.list_runs(con, status="Running", limit=200) + orch.list_runs(con, status="Pending", limit=200)
     s = {
         "now": orch.now_str(),
@@ -230,6 +230,7 @@ def state(con, email: str, role: str, mode: str) -> dict:
         "recent": orch.list_runs(con, limit=RECENT_RUNS),
         "jobs": [_job_info(j) for j in orch.list_jobs(con) if j["remote_run"]],
         "today": orch.run_status_counts(con, orch.now_str()[:10] + " 00:00:00"),
+        "sites": list(sites),  # the machine switcher (F6): links only, the same for every role
     }
     if role == "operator":  # the screen may show customer data: viewers do not even learn what exists
         s["screen"] = [{"queue": h["queue"], "helper_running": h["running"], "live": h["watching"]}
@@ -305,6 +306,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "Orch"
     sys_version = ""
     auth = LocalAuth()  # replaced per server in make_server()
+    sites = ()  # orch.web_sites(), set per server in make_server()
 
     # BaseHTTPRequestHandler logs every request to stderr; send ours to logs/web.log instead.
     def log_message(self, fmt, *args):
@@ -399,7 +401,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/state":
             con = orch.connect()
             try:
-                return 200, None, state(con, email, role, self.auth.mode)
+                return 200, None, state(con, email, role, self.auth.mode, self.sites)
             finally:
                 con.close()
         m = LOGS_PATH.fullmatch(url.path)
@@ -501,8 +503,8 @@ class Handler(BaseHTTPRequestHandler):
             con.close()
 
 
-def make_server(bind: str, port: int, auth=None) -> ThreadingHTTPServer:
-    handler = type("OrchHandler", (Handler,), {"auth": auth or LocalAuth()})
+def make_server(bind: str, port: int, auth=None, sites=()) -> ThreadingHTTPServer:
+    handler = type("OrchHandler", (Handler,), {"auth": auth or LocalAuth(), "sites": tuple(sites)})
     srv = ThreadingHTTPServer((bind, port), handler)
     srv.daemon_threads = True
     return srv
@@ -537,10 +539,11 @@ def serve(bind: str, port: int, no_auth: bool = False) -> int:
     # web to everyone, while --no-auth stays view-only even if exposed by mistake.
     auth = LocalAuth() if no_auth else access_auth_from_env()
     keep_days = orch.audit_days()  # a bad ORCH_AUDIT_DAYS stops the web (exit 2), never an engine
+    sites = orch.web_sites()  # likewise a bad ORCH_WEB_SITES
     log_path = orch.setup_file_logging("web")
     orch.connect().close()  # create/migrate the DB before the first request
     try:
-        srv = make_server(bind, port, auth)
+        srv = make_server(bind, port, auth, sites)
     except OSError as e:  # e.g. the port is taken (another 'Orch Web' already runs)
         raise orch.OrchError(f"cannot listen on {bind}:{port}: {e}") from None
     host, port = srv.server_address[:2]
@@ -583,6 +586,7 @@ INDEX_HTML = """<!doctype html>
     <div class="topbar">
       <div class="title-block"><h1 id="page-title">Orch</h1><div class="sub" id="page-sub"></div></div>
       <div class="spacer"></div>
+      <label class="site" hidden><span>เครื่อง</span><select id="site" class="field"></select></label>
       <span class="fresh" id="fresh" role="status" aria-live="polite"></span>
       <span class="who" id="who"></span>
     </div>
@@ -647,6 +651,8 @@ svg { flex: none; }
 .topbar h1 { font-size: 22px; margin: 0; }
 .topbar .sub { color: var(--muted); font-size: 13px; }
 .spacer { flex: 1; }
+.site { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+.site select { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); padding: 4px 8px; max-width: 220px; }
 .who { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 .fresh { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; background: var(--surface); }
 .fresh .dot { background: var(--ok); }
@@ -1238,9 +1244,34 @@ function toast(msg, bad) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => fill($("toast-root")), bad ? 6000 : 2600);
 }
 
+// ---- machine switcher (F6): links to the other Orch machines of the company, from ORCH_WEB_SITES ----
+let sitesSig = null, siteHere = "";
+const hostOf = (url) => { try { return new URL(url).host; } catch (e) { return null; } };
+function renderSites() {
+  const sites = (S.data.sites || []).filter((s) => s.url.startsWith("https://") && hostOf(s.url)), sig = JSON.stringify(sites);
+  if (sig === sitesSig) return;  // rebuilt only when the list changes, so an open dropdown survives a refresh
+  sitesSig = sig;
+  const sel = $("site");
+  sel.closest(".site").hidden = !sites.length;
+  const here = sites.find((s) => hostOf(s.url) === location.host);
+  siteHere = here ? here.url : "";
+  fill(sel, here ? null : h("option", { value: "" }, "เครื่องนี้ (" + location.host + ")"),
+    sites.map((s) => h("option", { value: s.url }, s.name)));
+  sel.value = siteHere;
+}
+function goSite(e) {
+  const url = e.target.value;
+  e.target.value = siteHere;  // the menu keeps naming this machine until the other page has loaded
+  if (!url.startsWith("https://") || hostOf(url) === location.host) return;
+  location.assign(url + "/" + location.hash);
+}
+// Back from the bfcache restores the page as it was when it left: show this machine in the menu again.
+window.addEventListener("pageshow", (e) => { if (e.persisted && S.data) { sitesSig = null; renderSites(); } });
+
 // ---- render ----
 function renderChrome() {
   if (S.data) {
+    renderSites();
     const local = S.data.mode === "local";
     $("who").textContent = local ? "ดูอย่างเดียว (ไม่มีการล็อกอิน)" : `${S.data.user.email} · ${S.data.user.role}`;
     $("rail-clock").textContent = "เวลาเครื่อง " + showTs(S.data.now);
@@ -1283,7 +1314,7 @@ function render() {
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.sel != null && !$("dialog-root").childNodes.length) closeRun(); });
 document.addEventListener("visibilitychange", schedule);
 window.addEventListener("hashchange", () => { fromHash(); closeRun(true); render(); });
-document.addEventListener("DOMContentLoaded", () => { fromHash(); render(); schedule(); setInterval(renderChrome, 1000); });
+document.addEventListener("DOMContentLoaded", () => { $("site").addEventListener("change", goSite); fromHash(); render(); schedule(); setInterval(renderChrome, 1000); });
 """
 
 PAGES = {

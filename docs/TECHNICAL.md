@@ -485,6 +485,8 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
   - `/api/state` มี `today` = `run_status_counts(since=เที่ยงคืนของเครื่อง)` (run ที่จบตั้งแต่เที่ยงคืนตามสถานะ + ทุก run ที่ Running/Pending) สำหรับตัวเลขในหน้าภาพรวม
   - หน้าจอสด: ขอภาพทุก 2 วินาทีด้วย `fetch` แสดงผ่าน blob URL มีปุ่มหยุดดู/ดูต่อ และหยุดขอเมื่อแท็บถูกซ่อน เปลี่ยนแท็บ หรือปิดแผง เครื่องจึงหยุดจับภาพภายใน 30 วินาที
   - วิดีโอ: `<video controls preload="none">` จึงโหลด (และบันทึก audit `video`) เมื่อกดเล่นเท่านั้น
+  - กติกาเดิมทั้งหมด: ไม่มี inline script/style (CSP `default-src 'self'`), ไม่ใช้ `innerHTML` (ไอคอนสร้างด้วย `createElementNS`, ข้อมูลทุกค่าใส่เป็นข้อความ),
+    ไม่มีฟอนต์หรือไฟล์จากที่อื่น ส่วน `fill()` กรอง null และ array แบบเดียวกับ `h()` เพราะ `replaceChildren` จะแสดงเป็นข้อความ "null"
 - **log ตามบทบาท (ตัดสินใจ 2026-11-28, security-check §8):** `/api/runs/<id>/logs` เรียก `orch.web_logs(con, run_id, role, after)`
   operator ได้ทุกบรรทัด ส่วน viewer และ `--no-auth` ไม่ได้บรรทัด `OUT` (output ของงาน ซึ่งอาจมีข้อมูลลูกค้า) SQL เป็นตัวกรอง (`get_logs(..., output=False)`)
   และ response มี `output_hidden` ให้หน้าเว็บแสดงข้อความว่าซ่อนอะไรไว้ CLI และ GUI บนเครื่องยังแสดงครบ
@@ -492,8 +494,16 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
   `serve()` ตรวจค่านี้ก่อนเริ่ม (ผิด = exit 2) แล้วเปิด thread `audit-pruner` ที่เรียก `orch.prune_web_audit` ตอนเริ่มและทุก `AUDIT_PRUNE_EVERY` = 1 ชั่วโมง
   เป็นงานของเว็บไม่ใช่ engine เพราะมีแค่เว็บที่เขียน `web_audit` ค่าที่ผิดจึงหยุดแค่เว็บ ไม่ทำให้คิวหยุดรันงาน
   `orch.py prune` ลบ run เก่าก่อนแล้วจึงลบ audit เก่า ค่า `ORCH_AUDIT_DAYS` ที่ผิดทำให้ exit 2 หลังจากลบ run แล้ว (ไม่ขวางการลบ run)
-  - กติกาเดิมทั้งหมด: ไม่มี inline script/style (CSP `default-src 'self'`), ไม่ใช้ `innerHTML` (ไอคอนสร้างด้วย `createElementNS`, ข้อมูลทุกค่าใส่เป็นข้อความ),
-    ไม่มีฟอนต์หรือไฟล์จากที่อื่น ส่วน `fill()` กรอง null และ array แบบเดียวกับ `h()` เพราะ `replaceChildren` จะแสดงเป็นข้อความ "null"
+- **เมนูสลับเครื่อง (F6, design §12):** `orch.web_sites()` อ่าน `ORCH_WEB_SITES` (`ชื่อ=https://host[:port]` คั่นด้วย `;`) ตรวจชื่อ (1–40 ตัวอักษรที่พิมพ์ได้,
+  ห้ามซ้ำโดยไม่สนตัวพิมพ์เล็ก-ใหญ่), ลิงก์ (`https://` + host เท่านั้น ไม่มี path/query/fragment/user:password, port 1–65535, host ไม่เกิน 253 ตัวอักษร)
+  และไม่เกิน `WEB_SITES_MAX` = 20 `_site_origin()` เขียนลิงก์แบบเดียวกับ origin ของเบราว์เซอร์ (ตัวเล็ก, ตัด `:443`, port ไม่มีเลข 0 นำหน้า) แล้วจึงตรวจซ้ำ
+  host ที่ส่วนสุดท้ายเป็นตัวเลขหรือ `0x...` ต้องเป็น IPv4 แบบจุดสี่ส่วน เพราะ URL parser ของเบราว์เซอร์อ่านแบบนั้นเป็น IPv4 (`orch.123` จะทำให้ `new URL` error)
+  `test_19` เอาทุกลิงก์ที่ผ่านไปให้ `node` อ่านด้วย `new URL(...).origin` แล้วต้องได้ค่าเดิม
+  `serve()` ตรวจก่อนเปิด port (ผิด = exit 2) แล้ว `make_server(..., sites)` ส่งรายชื่อใน `/api/state` เป็น `"sites"` ทุก role และทุกโหมด
+  หน้าเว็บสร้าง `<select id="site">` ใหม่เฉพาะเมื่อรายชื่อเปลี่ยน (ข้ามลิงก์ที่ `new URL` อ่านไม่ได้) เลือกเครื่องที่ host ตรงกับ `location.host`
+  (ถ้าไม่มีจะเพิ่ม "เครื่องนี้" เช่นเปิดด้วยชื่ออื่นที่ไม่อยู่ในรายชื่อ) ตรวจ `https://` ซ้ำก่อน `location.assign` และตั้งเมนูกลับเป็นเครื่องนี้ก่อนเปลี่ยนหน้า
+  ส่วน `pageshow` ที่กลับมาจาก bfcache วาดเมนูใหม่ เมนูจึงไม่ค้างที่ชื่อเครื่องอื่นเมื่อเครื่องนั้นเปิดไม่ได้หรือกด Back
+  เป็นแค่ลิงก์: ไม่ได้แก้ CSP, CORP, การตรวจ Origin/Host หรือ JWT และไม่มีการดึงข้อมูลข้ามเครื่อง
 - log: `logs/web.log` ข้าง DB บรรทัดละ IP, method, path (ไม่มี query string), status, อีเมล ไม่บันทึก header หรือ cookie
 
 ## 15. การลงทะเบียนกับ Task Scheduler
@@ -614,6 +624,7 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | `DENIED_AUDIT_EVERY` | 60 s | การปฏิเสธแบบเดียวกัน (อีเมล + เป้าหมาย + ข้อความ) บันทึกใน `web_audit` ได้ไม่เกินหนึ่งแถวต่อช่วงนี้ |
 | `DENIED_AUDIT_MAX` | 10 | จำนวนแถว `denied` สูงสุดของอีเมลหนึ่งต่อ `DENIED_AUDIT_EVERY` ไม่ว่าเป้าหมายจะเป็นอะไร |
 | `AUDIT_TARGET_MAX` | 200 ตัวอักษร | ความยาวสูงสุดของ `web_audit.target` (มาจาก URL เช่นชื่อ Job) |
+| `WEB_SITES_MAX` | 20 | จำนวนเครื่องสูงสุดใน `ORCH_WEB_SITES` |
 | `AUDIT_DAYS_DEFAULT` / `AUDIT_PRUNE_EVERY` (เว็บ) | 365 วัน / 3600 s | อายุของแถวใน `web_audit` ถ้าไม่ได้ตั้ง `ORCH_AUDIT_DAYS` / ความถี่ที่เว็บลบแถวเก่า |
 | `LIVE_RETRY_SEC` | 30 s | เวลารอก่อนเปิด ffmpeg ของภาพสดใหม่ หลังจากมันจบเอง |
 | `LIVE_FPS` / `LIVE_WIDTH` | 0.5 / 1280 px | ภาพสดอัปเดตทุก 2 วินาที / ความกว้างของภาพ |
@@ -623,13 +634,13 @@ params ถูกส่งมาทางตัวแปร `ORCH_PARAMS` แล�
 | Exit code | ความหมาย |
 |---|---|
 | 0 | สำเร็จ |
-| 2 | input ผิด หรือหา job/run ไม่เจอ (`OrchError` และ error ของ argparse) รวมถึง `stop-engine` ที่ไม่มี engine รันอยู่ หรือ engine ไม่หยุดภายใน `--wait` และ `screen` ที่หา ffmpeg ไม่เจอ รันใน session 0 หรือ `ORCH_VIDEO_DAYS` ไม่ถูกต้อง และ `web` / `prune` ที่ `ORCH_AUDIT_DAYS` ไม่ถูกต้อง |
+| 2 | input ผิด หรือหา job/run ไม่เจอ (`OrchError` และ error ของ argparse) รวมถึง `stop-engine` ที่ไม่มี engine รันอยู่ หรือ engine ไม่หยุดภายใน `--wait` และ `screen` ที่หา ffmpeg ไม่เจอ รันใน session 0 หรือ `ORCH_VIDEO_DAYS` ไม่ถูกต้อง และ `web` / `prune` ที่ `ORCH_AUDIT_DAYS` ไม่ถูกต้อง และ `web` ที่ `ORCH_WEB_SITES` ไม่ถูกต้อง |
 | 3 | `engine` / `screen`: มี engine หรือ helper ของคิวนี้รันอยู่แล้ว |
 | 4 | `engine` / `screen`: lock หรือแถวของ helper ถูกตัวอื่นยึดไประหว่างทำงาน |
 
 ## 17. การทดสอบ
 
-- ใช้ `unittest` (stdlib) รันด้วย `python -m unittest discover -s tests -p "test_*.py"` (138 test ใช้เวลาประมาณ 70 วินาที)
+- ใช้ `unittest` (stdlib) รันด้วย `python -m unittest discover -s tests -p "test_*.py"` (250 test ใช้เวลาประมาณ 2 นาที)
 - `tests/helpers.py`: `DBTestCase` สร้างโฟลเดอร์ชั่วคราวและ `ORCH_DB` แยกให้แต่ละ test มี `cli()`, `start_engine()` (เปิด engine เป็น subprocess จริง),
   `stop_engine()` (CTRL_BREAK หรือ SIGTERM), `wait_until()` และ `py_cmd()`
 - งานใน test ใช้ `sys.executable -c "..."` จึงรันได้ทุก OS

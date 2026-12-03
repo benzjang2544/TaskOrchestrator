@@ -191,7 +191,7 @@ python orch.py install-startup --queue ui --trigger logon --apply
 `orch_web.py` เป็นหน้าเว็บสำหรับดูงานและให้ operator สั่งรันหรือยกเลิกงานจากมือถือหรือเบราว์เซอร์ โดยเรียกฟังก์ชันใน `orch.py` เท่านั้นแบบเดียวกับ GUI
 
 - `python orch.py web --no-auth` ดูได้อย่างเดียวที่ `http://127.0.0.1:8765/` บนเครื่องเดียวกัน
-- ใช้จากนอกเครื่อง: ผ่าน Cloudflare Tunnel + Cloudflare Access (Orch ตรวจ token ของ Access เอง) ตั้ง `setx /M ORCH_WEB_TEAM` / `ORCH_WEB_AUD`
+- ใช้จากนอกเครื่อง: ผ่าน Cloudflare Tunnel + Cloudflare Access (Orch ตรวจ token ของ Access เอง) ตั้ง `setx /M ORCH_WEB_TEAM` / `ORCH_WEB_AUD` (บริษัทที่มีหลายเครื่องตั้ง `ORCH_WEB_SITES` เพื่อให้มีเมนูสลับเครื่อง ดู MANUAL §9.3.1)
   แล้ว `setup.bat -Web` ซึ่งลงทะเบียน task `Orch Web` ขั้นตอนทีละขั้นอยู่ใน `docs/MANUAL.md` §9.3
 - สิทธิ์: `orch.py web-user operator EMAIL` สั่งรันและยกเลิกได้ คนอื่นที่ผ่าน Access เป็น viewer และสั่งรันได้เฉพาะ Job ที่เปิด `--remote-run`
 - ทุกคำสั่งจากเว็บบันทึกไว้ ดูด้วย `orch.py web-user audit`

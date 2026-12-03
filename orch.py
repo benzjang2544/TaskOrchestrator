@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import ipaddress
 import json
 import logging
 import os
@@ -936,6 +937,57 @@ def audit_days() -> int:
     if not re.fullmatch(r"[0-9]{1,6}", raw) or int(raw) < 1:
         raise OrchError(f"ORCH_AUDIT_DAYS must be a whole number of days >= 1, got {raw[:20]!r}")
     return int(raw)
+
+
+WEB_SITES_MAX = 20
+_SITE_URL = re.compile(r"https://((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)"
+                       r"(?::([0-9]{1,5}))?/?")
+
+
+def _site_origin(url: str) -> str | None:
+    """https://host[:port] as a browser writes its origin (lower case, no default 443, no leading zeros), or None
+    if it is anything else or a host the browser's URL parser rejects: a last label that is a number is read as
+    IPv4 (WHATWG "ends in a number"), so it must be a plain dotted IPv4 address."""
+    m = _SITE_URL.fullmatch(url.lower())
+    if not m or len(m.group(1)) > 253:
+        return None
+    host, port = m.group(1), int(m.group(2)) if m.group(2) else 443
+    if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", host.rsplit(".", 1)[-1]):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return None
+    if not 1 <= port <= 65535:
+        return None
+    return "https://" + host + ("" if port == 443 else f":{port}")
+
+
+def web_sites() -> list[dict]:
+    """The machine switcher of the web page (F6): ORCH_WEB_SITES = "Name=https://host;Name2=https://host2".
+    Only https://host[:port] links: the page navigates to them, so no path, query or user:password."""
+    raw = os.environ.get("ORCH_WEB_SITES", "").strip()
+    parts = [p.strip() for p in raw.split(";") if p.strip()]
+    if len(parts) > WEB_SITES_MAX:
+        raise OrchError(f"ORCH_WEB_SITES: at most {WEB_SITES_MAX} machines, got {len(parts)}")
+    sites, names, origins = [], set(), set()
+    for part in parts:
+        name, eq, url = (s.strip() for s in part.partition("="))
+        if not eq:
+            raise OrchError(f"ORCH_WEB_SITES: {part[:60]!r} must be Name=https://host")
+        if not 1 <= len(name) <= 40 or not name.isprintable():
+            raise OrchError(f"ORCH_WEB_SITES: a machine name must be 1-40 printable characters, got {name[:60]!r}")
+        origin = _site_origin(url)
+        if origin is None:
+            raise OrchError(f"ORCH_WEB_SITES: {name}'s link must be https://host or https://host:port only,"
+                            f" got {url[:80]!r}")
+        if name.casefold() in names:
+            raise OrchError(f"ORCH_WEB_SITES: the name {name!r} is listed twice")
+        if origin in origins:
+            raise OrchError(f"ORCH_WEB_SITES: the link {origin} ({name}) is listed twice")
+        names.add(name.casefold())
+        origins.add(origin)
+        sites.append({"name": name, "url": origin})
+    return sites
 
 
 def prune_web_audit(con, days: int, now: dt.datetime | None = None) -> int:
