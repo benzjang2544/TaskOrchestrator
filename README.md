@@ -19,6 +19,7 @@
 | `orch_engine.bat [QUEUE]` | รัน engine ของคิวที่ระบุในหน้าต่างนี้ (Ctrl+C เพื่อหยุด) |
 | `orch.bat` | ตัวเรียก CLI ใช้ `orch query` แทน `python orch.py query` ได้ |
 | `setup.bat` / `setup.ps1` | **ติดตั้งหรืออัปเดตแบบดับเบิลคลิกครั้งเดียว** (ดูหัวข้อติดตั้ง) |
+| `update.bat` / `update.ps1` | อัปเดตเครื่องที่มี Orch อยู่แล้วทุกคิวในรอบเดียว: backup, รองานที่รันอยู่, รัน `setup.ps1` ทีละคิว แล้วตรวจผล (MANUAL §1.3) |
 | `uninstall.bat` / `uninstall.ps1` | ถอนการติดตั้ง (เก็บข้อมูลไว้) |
 | `package.bat` | สร้างไฟล์ zip สำหรับส่งไปติดตั้งเครื่องอื่น (`dist\Orch-<วันที่>.zip`) |
 | `tools/backup_db.py` | สคริปต์ backup `orch.db` สำหรับตั้งเป็นงานใน Orch (ดู MANUAL §10.6) |

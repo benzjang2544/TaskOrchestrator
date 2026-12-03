@@ -122,7 +122,7 @@ class TestInstallStartup(DBTestCase):
 
     def test_bat_launchers_exist_ascii_crlf(self):
         for name in ("orch.bat", "orch_gui.bat", "orch_engine.bat", "start_orch.bat", "setup.bat", "setup-ui.bat",
-                     "uninstall.bat", "package.bat"):
+                     "uninstall.bat", "package.bat", "update.bat"):
             with open(os.path.join(ROOT, name), "rb") as f:
                 data = f.read()
             data.decode("ascii")
@@ -134,7 +134,10 @@ class TestInstallStartup(DBTestCase):
 SETUP_SCRIPTS = {"setup.ps1": ("'init'", "'install-startup'", "'stop-engine'", "'--apply'", "'--web'", "'--screen'",
                                "\"Orch Screen ($Queue)\""),
                  "uninstall.ps1": ("stop-engine", "Unregister-ScheduledTask", "orch_gui", "Start-Transcript",
-                                   "'Orch Web'", "'Orch Screen (*)'")}
+                                   "'Orch Web'", "'Orch Screen (*)'"),
+                 # update.ps1 runs setup.ps1 once per installed queue, so it keeps no install logic of its own
+                 "update.ps1": ("'query'", "'runs'", "'run'", r"tools\backup_db.py", "'setup.ps1'", "'-AllowUser'",
+                                "Start-Transcript")}
 
 
 def _is_admin() -> bool:
@@ -242,9 +245,9 @@ class TestSetupScripts(DBTestCase):
                                timeout=120)  # setup runs again on every update: no error
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
 
-    def run_setup_functions(self, names, body):
-        """Load setup.ps1's own functions `names` (from the script's AST) and run `body`; returns stdout lines."""
-        script = os.path.join(ROOT, "setup.ps1")
+    def run_setup_functions(self, names, body, script_name="setup.ps1"):
+        """Load the script's own functions `names` (from its AST) and run `body`; returns stdout lines."""
+        script = os.path.join(ROOT, script_name)
         quoted = ", ".join(f"'{n}'" for n in names)
         ps = ("$ErrorActionPreference = 'Stop'; $e = $null; "
               f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{script}', [ref]$null, [ref]$e); "
@@ -269,6 +272,21 @@ class TestSetupScripts(DBTestCase):
         out = self.run_setup_functions(["Get-LogonTaskUsers"], "'N|' + @(Get-LogonTaskUsers 'Orch Engine (x)').Count")
         self.assertTrue(any(l.startswith("N|") for l in out), out)
 
+    def test_update_reads_the_engine_task_arguments(self):
+        # update.ps1 finds the install folder and DB in the arguments install-startup gave the engine task
+        cases = [(r"C:\Orch\orch.py", r"C:\Orch\orch.db"),
+                 (r"D:\Program Files\Orch\orch.py", r"D:\Program Files\Orch\orch.db")]
+        body = []
+        for i, (py, db) in enumerate(cases):
+            args = subprocess.list2cmdline([py, "--db", db, "engine", "--queue", "ui"])
+            body.append(f"$r = Read-EngineArguments '{args}'; 'C{i}|' + $r.OrchPy + '|' + $r.Db")
+        body.append(r"'BAD|' + ($null -eq (Read-EngineArguments 'C:\Orch\orch.py --db C:\Orch\orch.db web --port 8765'))")
+        out = self.run_setup_functions(["Read-EngineArguments"], "; ".join(body), "update.ps1")
+        got = {l.split("|", 1)[0]: l.split("|", 1)[1] for l in out if "|" in l}
+        for i, (py, db) in enumerate(cases):
+            self.assertEqual(got[f"C{i}"], f"{py}|{db}")
+        self.assertEqual(got["BAD"], "True")
+
     def test_setup_logon_user_wiring(self):
         with open(os.path.join(ROOT, "setup.ps1"), encoding="utf-8-sig") as f:
             text = f.read()
@@ -280,8 +298,9 @@ class TestSetupScripts(DBTestCase):
     def test_scripts_refuse_without_admin(self):
         target = os.path.join(self.tmp, "install")
         for name in SETUP_SCRIPTS:
+            extra = [] if name == "update.ps1" else ["-InstallDir", target]  # update finds the folder itself
             r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                                os.path.join(ROOT, name), "-InstallDir", target],
+                                os.path.join(ROOT, name), *extra],
                                capture_output=True, timeout=60)
             self.assertEqual(r.returncode, 1, name)
             self.assertFalse(os.path.exists(target), name)  # nothing touched before the admin check

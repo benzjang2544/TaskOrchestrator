@@ -24,6 +24,7 @@ python orch.py screen --queue ui                      # screen helper (signed-in
 python orch.py install-startup --queue default --trigger boot   # prints the Register-ScheduledTask script (--apply runs it)
 setup.bat [-InstallDir C:\Orch] [-Queue Q -Trigger boot|logon] [-User U]   # one-click install/update (UAC); uninstall.bat keeps data
 setup-ui.bat                                          # = setup.bat -Queue ui -Trigger logon (task for the signed-in user)
+update.bat [-TestJob NAME] [-NoWait] [-Yes] [-Web]    # existing machine: backup, then setup.ps1 for every installed queue, then check
 package.bat                                           # dist\Orch-<date>.zip of the committed files (git archive)
 python -m unittest discover -s tests -p "test_*.py"   # all tests (run from repo root)
 cd tests && python -m unittest test_06_finalize       # one module
@@ -31,9 +32,10 @@ cd tests && python -m unittest test_08_engine.TestEngine.test_graceful_shutdown_
 ```
 
 `start_orch.bat` / `orch_engine.bat` / `orch_gui.bat` / `orch.bat` are end-user launchers. Keep them
-ASCII with CRLF line endings, and `setup.ps1` / `uninstall.ps1` UTF-8 **with BOM** + CRLF (PowerShell 5.1 reads BOM-less
+ASCII with CRLF line endings, and `setup.ps1` / `uninstall.ps1` / `update.ps1` UTF-8 **with BOM** + CRLF (PowerShell 5.1 reads BOM-less
 files as ANSI, which garbles their Thai messages); `test_11_install` checks both. The installer scripts must only call `orch.py`
-verbs (`init`, `stop-engine`, `install-startup --apply`, incl. `--web` / `--screen`) and contain no Orch logic of their own. The user-facing docs are in Thai: `README.md`,
+verbs (`init`, `stop-engine`, `install-startup --apply`, incl. `--web` / `--screen`) and contain no Orch logic of their own;
+`update.ps1` reads `query` / `runs` / `run`, backs up with `tools\backup_db.py` and installs only by running `setup.ps1` per queue. The user-facing docs are in Thai: `README.md`,
 `docs/MANUAL.md` (usage/config) and `docs/TECHNICAL.md` (internals, constants, exit codes, deviations from SPEC).
 Update them when behavior, flags or constants change.
 

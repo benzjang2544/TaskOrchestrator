@@ -142,7 +142,7 @@ audit เก็บ 1 ปี (`ORCH_AUDIT_DAYS`) เว็บลบแถวท�
 
 - ทุกการเปลี่ยนแปลง (Job สำคัญ, สิทธิ์, ค่า Cloudflare, เวอร์ชันของ Orch) บันทึกใน `docs/changelog.md` ก่อนทำ
 - การเปลี่ยนที่กระทบเครื่องจริง (อัปเดตเวอร์ชัน, เปลี่ยน Access policy, เพิ่ม operator) ต้องให้เจ้าของระบบอนุมัติก่อน
-- อัปเดตเวอร์ชัน: backup ก่อน แล้วแตก zip ใหม่ รัน `setup.bat` (ใส่ `-Web` ถ้าใช้หน้าเว็บ) และ `setup-ui.bat` สำหรับคิว `ui` จากนั้นทำหัวข้อ 3
+- อัปเดตเวอร์ชัน: แตก zip ใหม่ แล้วรัน `update.bat` ขณะ login ด้วย user ของ robot (backup และติดตั้งทุกคิวให้ในรอบเดียว MANUAL §1.3 "อัปเดตทุกคิวในรอบเดียว") หรือทำเองทีละขั้น: backup ก่อน รัน `setup.bat` (ใส่ `-Web` ถ้าใช้หน้าเว็บ) และ `setup-ui.bat` สำหรับคิว `ui` จากนั้นทำหัวข้อ 3
   (setup จัดการเฉพาะคิวที่สั่ง: `setup-ui.bat` หยุดและเปิด `Orch Screen (ui)` ที่มีอยู่ให้เองแม้ไม่ใส่ `-Screen` แต่ `setup.bat` ของคิว `default` ไม่แตะตัวจับภาพของคิว `ui`)
 - อัปเดต ffmpeg: Orch ไม่อัปเดตให้ ให้ผู้ดูแลอัปเดตเอง (เช่น `winget upgrade Gyan.FFmpeg` ในนามของ user ของ robot) แล้วรีสตาร์ทตัวจับภาพและบันทึกเวอร์ชันในหัวข้อ 2
 - ทบทวนทุกเดือน: อ่าน log ย้อนหลัง, ตรวจว่า backup ยังรันและ restore ได้, ตรวจรายชื่อ operator และ Access policy, ตรวจว่าคนที่ login เข้าเครื่องได้ (`Get-LocalGroupMember Users` และ `'Remote Desktop Users'`) เป็นคนในทีมเท่านั้น เพราะทุกคนบนเครื่องอ่าน `orch.db` ได้,
@@ -155,8 +155,12 @@ audit เก็บ 1 ปี (`ORCH_AUDIT_DAYS`) เว็บลบแถวท�
 - [x] ลอง restore จาก backup จริงหนึ่งครั้ง (หัวข้อ 6) · 2026-11-29 TEST-PC ตาม MANUAL §10.6.5 ข้อมูลครบ งานหยุดประมาณ 15 วินาที
 - [ ] จำลองความล้มเหลวหนึ่งครั้งแล้วเห็นสัญญาณตามหัวข้อ 3 (เช่น kill `Orch Web` แล้วกลับมาเองภายใน 5 นาที และ `Invoke-WebRequest` ได้ 401 อีกครั้ง)
 - [ ] กรอกชื่อเจ้าของ ผู้ติดต่อ และที่เก็บ backup ในหัวข้อ 1 และ 6
-- [ ] ทำตาม MANUAL §9.3 กับบัญชี Cloudflare จริง (UAT) รวมการล็อกอินด้วย Google และ Hotmail ผ่าน One-time PIN และยิง request ตรงในนาม viewer (ขั้น 10)
-      · 2026-11-29 รอ IT ตั้ง Tunnel + Access ตาม `docs/it-request-cloudflare.md` · ส่วนที่ไม่ต้องใช้ Cloudflare ผ่านแล้วด้วย Access จำลอง (README checklist)
+- [x] ทำตาม MANUAL §9.3 กับบัญชี Cloudflare จริง (UAT) รวมการล็อกอินด้วย Google และ Hotmail ผ่าน One-time PIN และยิง request ตรงในนาม viewer (ขั้น 10)
+      · 2026-12-03 TEST-PC ผ่าน `orch3.example.com` (team `<team>.cloudflareaccess.com`, Tunnel ของ `cloudflared` เดิมบนเครื่อง):
+      ไม่มี cookie / JWT ปลอม / header อีเมลปลอม → Cloudflare ส่งไปหน้าล็อกอิน · viewer: `/api/state` 200 ไม่มี params, ยกเลิก 403 (มีแถว `denied`), POST ไม่มี `X-Orch-Request` 403,
+      log ซ่อน output, หน้าจอสดและวิดีโอ 403 · operator (`op@`, `op2@`): สั่งรัน run #119 สำเร็จ, ดูหน้าจอสด, สั่งรัน #120 แล้วยกเลิก → Cancelled, ทุกคำสั่งอยู่ใน `web-user audit`
+      · One-time PIN ใน Incognito, อีเมลนอก policy และมือถือ: ผู้ใช้ทดสอบเองและรายงานว่าใช้งานได้ปกติ
+      · ระหว่างทาง: IT ส่ง hostname `orch1.example.com` มาแต่ Tunnel ชี้ `orch3` มาที่ 8765 และ `orch3` ยังไม่มี Access ครอบ (Orch ตอบ 401 ทุก request จึงไม่รั่ว) IT เพิ่ม `orch3` เข้า Access application แล้ว
 - [ ] ติดตั้งตัวจับภาพด้วย `setup-ui.bat -Screen` บนเครื่องจริง บันทึกเวอร์ชันของ ffmpeg ในหัวข้อ 2 และไล่ checklist "Phase 2B" ใน README
       (ข้อที่ทำแล้วบนเครื่อง dev: วิดีโอของงานที่ล้มเหลว, ไฟล์ที่ถูก kill ยังเปิดได้, ภาพสดไม่ค้างเมื่อเว็บอ่านถี่ ๆ, CPU ประมาณ 17%)
       2026-11-29 TEST-PC: ติดตั้งแล้ว (ffmpeg 9.1 Gyan full build) ผ่าน 4 ข้อใน README (รวมกรณีไม่มี ffmpeg) เหลือข้อที่ต้องใช้หน้าเว็บและ RDP
