@@ -43,6 +43,48 @@ class TestInstallStartup(DBTestCase):
             self.assertIn("-Trigger @($trigger, $repeat)", s)
             self.assertIn("-MultipleInstances IgnoreNew", s)  # what makes repeated launches harmless
 
+    def test_web_script(self):
+        s = orch.build_web_startup_script(9000)
+        for must in ("'Orch Web'", "-UserId 'SYSTEM'", "New-ScheduledTaskTrigger -AtStartup",
+                     "-ExecutionTimeLimit ([TimeSpan]::Zero)", "-MultipleInstances IgnoreNew",
+                     "-RepetitionInterval (New-TimeSpan -Minutes 5)", "-Trigger @($trigger, $repeat)",
+                     "web --port 9000"):
+            self.assertIn(must, s)
+        self.assertIn(f'--db "{self.db}"' if " " in self.db else f"--db {self.db}", s)
+        self.assertNotIn("--no-auth", s)  # the task always serves the access (login) mode
+        self.assertNotIn("engine", s.split("$action", 1)[1].split("\n", 1)[0])
+        for bad in (0, 70000):
+            with self.assertRaises(orch.OrchError):
+                orch.build_web_startup_script(bad)
+
+    def test_web_cli(self):
+        out = self.cli("install-startup", "--web", "--port", "8800").stdout
+        self.assertIn("web --port 8800", out)
+        self.assertIn("ORCH_WEB_TEAM", out)
+        self.assertIn("-TaskName 'Orch Web'", out)
+        for bad in (("--web", "--trigger", "logon"), ("--web", "--user", "bob"), ()):
+            self.assertEqual(self.cli("install-startup", *bad, check=False).returncode, 2, bad)
+
+    def test_screen_script(self):
+        s = orch.build_screen_startup_script("ui", "D\\rpa")
+        for must in ("'Orch Screen (ui)'", "New-ScheduledTaskTrigger -AtLogOn -User $user", "$user = 'D\\rpa'",
+                     "-LogonType Interactive", "-ExecutionTimeLimit ([TimeSpan]::Zero)", "-MultipleInstances IgnoreNew",
+                     "-RepetitionInterval (New-TimeSpan -Minutes 5)", "screen --queue ui"):
+            self.assertIn(must, s)
+        self.assertNotIn("SYSTEM", s)  # session 0 has no desktop
+        self.assertIn("$env:USERNAME", orch.build_screen_startup_script("ui"))  # default: whoever runs it
+
+    def test_screen_cli(self):
+        out = self.cli("install-startup", "--screen", "--queue", "ui").stdout
+        self.assertIn("screen --queue ui", out)
+        self.assertIn("ffmpeg", out)
+        self.assertIn("-TaskName 'Orch Screen (ui)'", out)
+        self.assertEqual(self.cli("install-startup", "--screen", "--trigger", "logon").returncode, 0)
+        for bad in (("--screen", "--trigger", "boot"), ("--screen", "--web")):
+            r = self.cli("install-startup", *bad, check=False)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertNotIn("Register-ScheduledTask", r.stdout)
+
     def test_quotes_escaped(self):
         self.assertIn("'Orch Engine (it''s)'", orch.build_startup_script("it's", "boot"))
 
@@ -80,7 +122,7 @@ class TestInstallStartup(DBTestCase):
 
     def test_bat_launchers_exist_ascii_crlf(self):
         for name in ("orch.bat", "orch_gui.bat", "orch_engine.bat", "start_orch.bat", "setup.bat", "setup-ui.bat",
-                     "uninstall.bat", "package.bat"):
+                     "uninstall.bat", "package.bat", "update.bat"):
             with open(os.path.join(ROOT, name), "rb") as f:
                 data = f.read()
             data.decode("ascii")
@@ -89,8 +131,13 @@ class TestInstallStartup(DBTestCase):
 
 
 # orch.py verbs each installer script must keep calling (catches a rename in orch.py)
-SETUP_SCRIPTS = {"setup.ps1": ("'init'", "'install-startup'", "'stop-engine'", "'--apply'"),
-                 "uninstall.ps1": ("stop-engine", "Unregister-ScheduledTask", "orch_gui", "Start-Transcript")}
+SETUP_SCRIPTS = {"setup.ps1": ("'init'", "'install-startup'", "'stop-engine'", "'--apply'", "'--web'", "'--screen'",
+                               "\"Orch Screen ($Queue)\""),
+                 "uninstall.ps1": ("stop-engine", "Unregister-ScheduledTask", "orch_gui", "Start-Transcript",
+                                   "'Orch Web'", "'Orch Screen (*)'"),
+                 # update.ps1 runs setup.ps1 once per installed queue, so it keeps no install logic of its own
+                 "update.ps1": ("'query'", "'runs'", "'run'", r"tools\backup_db.py", "'setup.ps1'", "'-AllowUser'",
+                                "Start-Transcript")}
 
 
 def _is_admin() -> bool:
@@ -157,9 +204,50 @@ class TestSetupScripts(DBTestCase):
         with open(os.path.join(d, "orch.db"), "a") as f:  # the setup account can still write
             f.write("y")
 
-    def run_setup_functions(self, names, body):
-        """Load setup.ps1's own functions `names` (from the script's AST) and run `body`; returns stdout lines."""
+    def test_private_acl_for_videos_and_screen(self):
+        # videos\ and screen\ may show customer data, logs\ operator e-mails, backup\ copies of orch.db: only SYSTEM,
+        # Administrators and the writers (the logon engine's user, whose engine and screen helper write them);
+        # plain Users must not even read them
+        d = os.path.join(self.tmp, "inst")
+        os.makedirs(os.path.join(d, "videos"))
+        with open(os.path.join(d, "videos", "run-1-1.mp4"), "w") as f:
+            f.write("x")
         script = os.path.join(ROOT, "setup.ps1")
+        os.makedirs(os.path.join(d, "logs"))
+        with open(os.path.join(d, "logs", "web.log"), "w") as f:
+            f.write("x")
+        paths = [d, os.path.join(d, "videos"), os.path.join(d, "videos", "run-1-1.mp4"), os.path.join(d, "screen"),
+                 os.path.join(d, "logs"), os.path.join(d, "logs", "web.log"), os.path.join(d, "backup")]
+        ps = ("$ErrorActionPreference = 'Stop'; $e = $null; "
+              f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{script}', [ref]$null, [ref]$e); "
+              "foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) "
+              "{ if ('Invoke-Exe', 'Set-InstallAcl', 'Set-PrivateAcl' -contains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) } }; "
+              "$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name; "
+              f"Set-InstallAcl '{d}' @($me); "
+              f"foreach ($sub in 'videos', 'screen', 'logs', 'backup') {{ Set-PrivateAcl (Join-Path '{d}' $sub) @($me) }}; "
+              "foreach ($p in @(" + ", ".join(f"'{p}'" for p in paths) + ")) { "
+              "(Get-Acl $p).Access | ForEach-Object { '{0}|{1}|{2}' -f $p, $_.IdentityReference.Translate("
+              "[Security.Principal.SecurityIdentifier]).Value, $_.FileSystemRights } }; "
+              "'ME|' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = [l.split("|") for l in r.stdout.splitlines() if "|" in l]
+        me = next(l[1] for l in lines if l[0] == "ME")
+        sids = {p: {sid for q, sid, _ in (l for l in lines if l[0] != "ME") if q == p} for p in paths}
+        self.assertIn("S-1-5-32-545", sids[d])  # the install folder itself stays readable (Phase 1)
+        for p in paths[1:]:
+            self.assertNotIn("S-1-5-32-545", sids[p], p)  # Users
+            self.assertNotIn("S-1-5-11", sids[p], p)  # Authenticated Users
+            self.assertTrue({"S-1-5-18", "S-1-5-32-544", me} <= sids[p], (p, sids[p]))
+        with open(os.path.join(d, "videos", "run-1-1.mp4"), "a") as f:  # the writer can still write
+            f.write("y")
+        again = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                               timeout=120)  # setup runs again on every update: no error
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+
+    def run_setup_functions(self, names, body, script_name="setup.ps1"):
+        """Load the script's own functions `names` (from its AST) and run `body`; returns stdout lines."""
+        script = os.path.join(ROOT, script_name)
         quoted = ", ".join(f"'{n}'" for n in names)
         ps = ("$ErrorActionPreference = 'Stop'; $e = $null; "
               f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{script}', [ref]$null, [ref]$e); "
@@ -184,6 +272,21 @@ class TestSetupScripts(DBTestCase):
         out = self.run_setup_functions(["Get-LogonTaskUsers"], "'N|' + @(Get-LogonTaskUsers 'Orch Engine (x)').Count")
         self.assertTrue(any(l.startswith("N|") for l in out), out)
 
+    def test_update_reads_the_engine_task_arguments(self):
+        # update.ps1 finds the install folder and DB in the arguments install-startup gave the engine task
+        cases = [(r"C:\Orch\orch.py", r"C:\Orch\orch.db"),
+                 (r"D:\Program Files\Orch\orch.py", r"D:\Program Files\Orch\orch.db")]
+        body = []
+        for i, (py, db) in enumerate(cases):
+            args = subprocess.list2cmdline([py, "--db", db, "engine", "--queue", "ui"])
+            body.append(f"$r = Read-EngineArguments '{args}'; 'C{i}|' + $r.OrchPy + '|' + $r.Db")
+        body.append(r"'BAD|' + ($null -eq (Read-EngineArguments 'C:\Orch\orch.py --db C:\Orch\orch.db web --port 8765'))")
+        out = self.run_setup_functions(["Read-EngineArguments"], "; ".join(body), "update.ps1")
+        got = {l.split("|", 1)[0]: l.split("|", 1)[1] for l in out if "|" in l}
+        for i, (py, db) in enumerate(cases):
+            self.assertEqual(got[f"C{i}"], f"{py}|{db}")
+        self.assertEqual(got["BAD"], "True")
+
     def test_setup_logon_user_wiring(self):
         with open(os.path.join(ROOT, "setup.ps1"), encoding="utf-8-sig") as f:
             text = f.read()
@@ -195,8 +298,9 @@ class TestSetupScripts(DBTestCase):
     def test_scripts_refuse_without_admin(self):
         target = os.path.join(self.tmp, "install")
         for name in SETUP_SCRIPTS:
+            extra = [] if name == "update.ps1" else ["-InstallDir", target]  # update finds the folder itself
             r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                                os.path.join(ROOT, name), "-InstallDir", target],
+                                os.path.join(ROOT, name), *extra],
                                capture_output=True, timeout=60)
             self.assertEqual(r.returncode, 1, name)
             self.assertFalse(os.path.exists(target), name)  # nothing touched before the admin check

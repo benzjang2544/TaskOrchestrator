@@ -9,6 +9,13 @@
   5. orch.py init (creates the DB or migrates an existing one)
   6. orch.py install-startup --apply, start the task, wait for the engine
   7. GUI shortcuts (all-users Desktop + Start menu) and -InstallDir on the machine PATH
+  -Web also registers the web page ('Orch Web': orch.py install-startup --web --apply, SYSTEM at boot) and
+  checks it answers. It needs ORCH_WEB_TEAM and ORCH_WEB_AUD set machine-wide first (setx /M, docs\MANUAL.md).
+  An existing 'Orch Web' task is stopped during an update and started again afterwards, with or without -Web.
+  -Screen (with -Trigger logon) also registers the screen helper of -Queue ('Orch Screen (<queue>)': orch.py
+  install-startup --screen --apply, at logon of the engine's user): videos of failed runs and the web's live view.
+  It needs ffmpeg.exe on that user's PATH or in ORCH_FFMPEG; Orch does not install ffmpeg. An existing helper task
+  is stopped during an update and started again afterwards, with or without -Screen.
 
   Step 4 also locks down -InstallDir: the engine runs orch.py and the jobs in orch.db as SYSTEM, so anyone who can
   write there can run code as SYSTEM. Only SYSTEM, Administrators, the account running setup and -AllowUser may write;
@@ -21,6 +28,8 @@
   Example: setup.bat -Queue ui -Trigger logon                  (task for the user signed in now)
            setup.bat -Queue ui -Trigger logon -User DOMAIN\rpa
            setup.bat -AllowUser DOMAIN\opsuser   (that account effectively gets admin rights on this machine)
+           setup.bat -Web [-WebPort 8765]        (web page behind Cloudflare Tunnel + Access)
+           setup-ui.bat -Screen                  (queue ui + its screen helper, for the user signed in now)
 #>
 param(
     [string]$InstallDir = 'C:\Orch',
@@ -28,7 +37,10 @@ param(
     [ValidateSet('boot', 'logon')][string]$Trigger = 'boot',
     [string]$User = '',
     [string]$ShortcutName = 'Orch',
-    [string[]]$AllowUser = @()
+    [string[]]$AllowUser = @(),
+    [switch]$Web,
+    [ValidateRange(1, 65535)][int]$WebPort = 8765,
+    [switch]$Screen
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,9 +49,13 @@ $Src = $PSScriptRoot.TrimEnd('\')
 $OrchPy = Join-Path $InstallDir 'orch.py'
 $Db = Join-Path $InstallDir 'orch.db'
 $TaskName = "Orch Engine ($Queue)"
+$WebTask = 'Orch Web'
+$ScreenTask = "Orch Screen ($Queue)"
 $EnvKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
 $script:Step = 'เริ่มต้น'
 $script:DisabledTask = $false
+$script:DisabledWeb = $false
+$script:DisabledScreen = $false
 
 function Step([string]$Text) {
     $script:Step = $Text
@@ -101,6 +117,19 @@ function Set-InstallAcl([string]$Dir, [string[]]$Writers) {
     Invoke-Exe 'icacls.exe' (@($Dir, '/inheritance:r', '/grant:r') + $grants + @('/Q')) | Out-Null
     # Children must not keep explicit entries of their own (e.g. a writable orch.db): make them inherit only.
     Invoke-Exe 'icacls.exe' @((Join-Path $Dir '*'), '/reset', '/T', '/C', '/Q') | Out-Null
+}
+
+function Set-PrivateAcl([string]$Dir, [string[]]$Writers) {
+    # videos\ and screen\ may show customer data or passwords, logs\ holds operator e-mails (web.log) and
+    # backup\ holds full copies of orch.db: no Users read access (unlike the rest of the folder, which
+    # Set-InstallAcl leaves readable). The engines, the web and the screen helper run as SYSTEM or a writer,
+    # so all of them can still use these folders. Run after Set-InstallAcl, whose /reset /T puts every child
+    # back to plain inheritance.
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    $grants = @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+    foreach ($w in $Writers) { $grants += "${w}:(OI)(CI)M" }
+    Invoke-Exe 'icacls.exe' (@($Dir, '/inheritance:r', '/grant:r') + $grants + @('/Q')) | Out-Null
+    Invoke-Exe 'icacls.exe' @((Join-Path $Dir '*'), '/reset', '/T', '/C', '/Q') -OkCodes @(0, 2) | Out-Null
 }
 
 function Get-SessionUser {
@@ -177,6 +206,34 @@ try {
         throw '-User ใช้กับ -Trigger logon เท่านั้น (engine แบบ boot รันในนาม SYSTEM)'
     }
 
+    if ($Screen) {
+        Step 'ตรวจ ffmpeg ของตัวจับภาพ'
+        if ($Trigger -ne 'logon') {
+            throw '-Screen ใช้กับ -Trigger logon เท่านั้น เพราะตัวจับภาพต้องรันใน session ที่มีหน้าจอ (ใช้ setup-ui.bat -Screen)'
+        }
+        # The helper runs as $EngineUser, whose PATH may differ from this admin's: only a hint, never a failure
+        $ff = (Get-Item $EnvKey).GetValue('ORCH_FFMPEG', '')
+        if ($ff -and (Test-Path $ff)) { Ok "ORCH_FFMPEG ของเครื่อง = $ff" }
+        elseif (Get-Command ffmpeg -ErrorAction SilentlyContinue) { Ok "พบ ffmpeg ใน PATH: $((Get-Command ffmpeg).Source)" }
+        else {
+            Warn "ไม่พบ ffmpeg: ถ้า $EngineUser ไม่มี ffmpeg ใน PATH ของตัวเอง ตัวจับภาพจะไม่เริ่ม"
+            Warn 'ติดตั้งด้วย winget install Gyan.FFmpeg หรือ setx /M ORCH_FFMPEG <path ของ ffmpeg.exe> (docs\MANUAL.md)'
+        }
+    }
+
+    if ($Web) {
+        Step 'ตรวจค่า Cloudflare Access ของหน้าเว็บ'
+        # 'Orch Web' runs as SYSTEM, so only machine-wide values count (setx /M), not this user's
+        $team = (Get-Item $EnvKey).GetValue('ORCH_WEB_TEAM', '')
+        $aud = (Get-Item $EnvKey).GetValue('ORCH_WEB_AUD', '')
+        if (-not $team -or -not $aud) {
+            throw ('ยังไม่ได้ตั้ง ORCH_WEB_TEAM / ORCH_WEB_AUD ของเครื่อง: ใน cmd แบบ Administrator สั่ง ' +
+                'setx /M ORCH_WEB_TEAM <ทีม>.cloudflareaccess.com และ setx /M ORCH_WEB_AUD <AUD tag> แล้วรัน setup ใหม่ ' +
+                '(ขั้นตอนอยู่ใน docs\MANUAL.md)')
+        }
+        Ok "ทีม $team"
+    }
+
 
     Step 'ตรวจหา Python 3.10 ขึ้นไปแบบติดตั้งให้ทุกคน (all users)'
     $found = Find-Python
@@ -248,13 +305,32 @@ try {
         else { Ok 'ไม่มี engine เดิมทำงานอยู่' }
     }
 
+    $hadWeb = [bool](Get-ScheduledTask -TaskName $WebTask -ErrorAction SilentlyContinue)
+    if ($hadWeb) {
+        Step 'หยุดหน้าเว็บเดิมเพื่ออัปเดต'
+        Disable-ScheduledTask -TaskName $WebTask | Out-Null  # the 5-minute trigger must not relaunch it mid-copy
+        $script:DisabledWeb = $true
+        Stop-ScheduledTask -TaskName $WebTask -ErrorAction SilentlyContinue
+        Ok "หยุด '$WebTask' แล้ว"
+    }
+
+    $hadScreen = [bool](Get-ScheduledTask -TaskName $ScreenTask -ErrorAction SilentlyContinue)
+    if ($hadScreen) {
+        Step 'หยุดตัวจับภาพเดิมเพื่ออัปเดต'
+        # Stopping kills ffmpeg too (kill-on-close Job Object); the next helper decides any unfinished video file
+        Disable-ScheduledTask -TaskName $ScreenTask | Out-Null
+        $script:DisabledScreen = $true
+        Stop-ScheduledTask -TaskName $ScreenTask -ErrorAction SilentlyContinue
+        Ok "หยุด '$ScreenTask' แล้ว"
+    }
+
     Step "คัดลอกไฟล์ไปที่ $InstallDir"
     if ($Src -ieq $InstallDir) {
         Ok 'รันจากโฟลเดอร์ติดตั้งอยู่แล้ว ไม่ต้องคัดลอก'
     } else {
         # /E without /MIR: never deletes anything at the destination (orch.db, logs, user files stay)
         Invoke-Exe 'robocopy.exe' @($Src, $InstallDir, '/E', '/R:2', '/W:2', '/NFL', '/NDL', '/NJH', '/NP',
-            '/XD', '.git', '__pycache__', 'logs', 'backup', 'dist',
+            '/XD', '.git', '__pycache__', 'logs', 'backup', 'dist', 'videos', 'screen',
             '/XF', 'orch.db', 'orch.db-wal', 'orch.db-shm', 'python-*.exe', '*.whl') -OkCodes (0..7) | Out-Null
         Ok 'คัดลอกแล้ว (ฐานข้อมูลและ log เดิมไม่ถูกแตะ)'
     }
@@ -274,7 +350,8 @@ try {
         if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $writers += $w }
     }
     Set-InstallAcl $InstallDir $writers
-    Ok "เขียนได้เฉพาะ SYSTEM, Administrators, $($writers -join ', ') (ผู้ใช้อื่นอ่านได้อย่างเดียว)"
+    foreach ($sub in 'videos', 'screen', 'logs', 'backup') { Set-PrivateAcl (Join-Path $InstallDir $sub) $writers }
+    Ok "เขียนได้เฉพาะ SYSTEM, Administrators, $($writers -join ', ') (ผู้ใช้อื่นอ่านได้อย่างเดียว ยกเว้น videos, screen, logs และ backup ที่อ่านไม่ได้เลย)"
     $others = @($writers | Select-Object -Skip 1)
     if ($others) {
         Warn "$($others -join ', ') สั่งงานให้รันในนาม SYSTEM ได้ จึงเท่ากับมีสิทธิ์ admin ของเครื่องนี้"
@@ -317,6 +394,69 @@ try {
     }
     else { Warn "engine ยังไม่เริ่มภายใน 30 วินาที ดู $InstallDir\logs\engine-$Queue.log" }
 
+    $webState = 'ไม่ได้ติดตั้ง'
+    if ($Web) {
+        Step "ลงทะเบียนหน้าเว็บกับ Task Scheduler ('$WebTask', port $WebPort)"
+        Invoke-Exe $script:Py @($OrchPy, '--db', $Db, 'install-startup', '--web', '--port', "$WebPort", '--apply') | Out-Null
+        $script:DisabledWeb = $false  # re-registered with -Force: enabled again
+    } elseif ($hadWeb) {
+        Step "เปิดหน้าเว็บเดิมกลับ ('$WebTask')"
+        Enable-ScheduledTask -TaskName $WebTask | Out-Null
+        $script:DisabledWeb = $false
+    }
+    if ($Web -or $hadWeb) {
+        Start-ScheduledTask -TaskName $WebTask
+        # Up = it answers 401: the access mode refuses a request without a Cloudflare Access token, as it should
+        $webOk = $false
+        $port = $WebPort
+        if (-not $Web -and (Get-ScheduledTask -TaskName $WebTask).Actions[0].Arguments -match '--port (\d+)') {
+            $port = [int]$Matches[1]  # keep checking the port the existing task was registered with
+        }
+        for ($i = 0; $i -lt 15 -and -not $webOk; $i++) {
+            Start-Sleep -Seconds 1
+            try {
+                Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "http://127.0.0.1:$port/api/state" | Out-Null
+                $webOk = $true  # 200 without a token would mean the web is not checking logins
+                Warn 'หน้าเว็บตอบโดยไม่ต้องล็อกอิน: ตรวจว่า task ไม่ได้รันด้วย --no-auth'
+            } catch [System.Net.WebException] {
+                if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 401) { $webOk = $true }
+            }
+        }
+        if ($webOk) { $webState = "ทำงานอยู่ที่ http://127.0.0.1:$port/ (task '$WebTask')"; Ok $webState }
+        else {
+            $webState = "ยังไม่ตอบ (task '$WebTask')"
+            Warn "หน้าเว็บยังไม่ตอบภายใน 15 วินาที ดู $InstallDir\logs\web.log"
+        }
+    }
+
+    $screenState = 'ไม่ได้ติดตั้ง'
+    if ($Screen) {
+        Step "ลงทะเบียนตัวจับภาพกับ Task Scheduler ('$ScreenTask')"
+        Invoke-Exe $script:Py @($OrchPy, '--db', $Db, 'install-startup', '--screen', '--queue', $Queue,
+            '--user', $EngineUser, '--apply') | Out-Null
+        $script:DisabledScreen = $false  # re-registered with -Force: enabled again
+    } elseif ($hadScreen) {
+        Step "เปิดตัวจับภาพเดิมกลับ ('$ScreenTask')"
+        Enable-ScheduledTask -TaskName $ScreenTask | Out-Null
+        $script:DisabledScreen = $false
+    }
+    if ($Screen -or $hadScreen) {
+        Start-ScheduledTask -TaskName $ScreenTask
+        $check = ('import os, sys; os.environ[''ORCH_DB''] = sys.argv[1]; sys.path.insert(0, sys.argv[2]); import orch; ' +
+            's = [x for x in orch.screen_helper_states(orch.connect()) if x[''queue''] == sys.argv[3]]; ' +
+            'print(''running'' if s and s[0][''running''] else ''stopped'')')
+        $screenOk = $false
+        for ($i = 0; $i -lt 15 -and -not $screenOk; $i++) {
+            Start-Sleep -Seconds 1
+            $screenOk = ((Get-PyOutput @('-c', $check, $Db, $InstallDir, $Queue)) -eq 'running')
+        }
+        if ($screenOk) { $screenState = "ทำงานอยู่ (task '$ScreenTask')"; Ok $screenState }
+        else {
+            $screenState = "ยังไม่ทำงาน (task '$ScreenTask')"
+            Warn "ตัวจับภาพยังไม่เริ่ม: จะเริ่มเมื่อ user ของ task login ถ้า login อยู่แล้ว ดูสาเหตุใน $InstallDir\logs\screen-$Queue.log (เช่น ไม่พบ ffmpeg)"
+        }
+    }
+
     Step 'สร้าง shortcut ของ GUI'
     $ws = New-Object -ComObject WScript.Shell
     foreach ($dir in @([Environment]::GetFolderPath('CommonDesktopDirectory'), [Environment]::GetFolderPath('CommonPrograms'))) {
@@ -344,6 +484,8 @@ try {
     Write-Host "  Python         : $($found.Version)  ($script:Py)"
     Write-Host "  pyodbc         : $(if ($pyodbcOk) { 'พร้อมใช้' } else { 'ไม่มี (งาน sql กับ SQL Server ใช้ไม่ได้)' })"
     Write-Host "  engine         : $(if ($engineOk) { 'ทำงานอยู่' } else { 'ยังไม่ทำงาน' })  (task '$TaskName'$(if ($EngineUser) { ", รันในนาม $EngineUser" }))"
+    Write-Host "  หน้าเว็บ       : $webState"
+    Write-Host "  ตัวจับภาพ      : $screenState"
     Write-Host "  GUI            : ไอคอน '$ShortcutName' บน Desktop หรือใน Start menu"
     Write-Host '  CLI            : เปิดหน้าต่าง cmd/PowerShell ใหม่แล้วพิมพ์  orch query'
     Write-Host "  log การติดตั้ง : $LogFile"
@@ -357,6 +499,16 @@ try {
         Enable-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
         Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Warn 'เปิด engine เดิมกลับแล้ว'
+    }
+    if ($script:DisabledWeb) {
+        Enable-ScheduledTask -TaskName $WebTask -ErrorAction SilentlyContinue | Out-Null
+        Start-ScheduledTask -TaskName $WebTask -ErrorAction SilentlyContinue
+        Warn 'เปิดหน้าเว็บเดิมกลับแล้ว'
+    }
+    if ($script:DisabledScreen) {
+        Enable-ScheduledTask -TaskName $ScreenTask -ErrorAction SilentlyContinue | Out-Null
+        Start-ScheduledTask -TaskName $ScreenTask -ErrorAction SilentlyContinue
+        Warn 'เปิดตัวจับภาพเดิมกลับแล้ว'
     }
     Write-Host "  ดูรายละเอียดใน $LogFile"
     $rc = 1

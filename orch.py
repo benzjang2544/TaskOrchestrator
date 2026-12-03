@@ -23,13 +23,27 @@ import sys
 import threading
 import time
 
-SCHEMA_VERSION = 2  # 2: engine_lock.stop_requested
+if __name__ == "__main__":
+    # `python orch.py` runs this file as __main__; without this alias `import orch` (orch_web) would load
+    # a second copy whose OrchError main() cannot catch.
+    sys.modules.setdefault("orch", sys.modules[__name__])
+
+SCHEMA_VERSION = 5  # 2: engine_lock.stop_requested; 3: job_def.remote_run, web_user, web_audit; 4: screen_helper;
+                    # 5: screen_watcher, web_audit indexes
 TS_FMT = "%Y-%m-%d %H:%M:%S"
 ORCH_FILE = os.path.abspath(__file__)
 
 
 class OrchError(Exception):
     """User-facing error (bad input, missing job, validation failure...)."""
+
+
+class NotFound(OrchError):
+    """No such job, run or file (the web answers 404)."""
+
+
+class PermissionDenied(OrchError):
+    """The signed-in web user's role does not allow this (the web answers 403)."""
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +264,8 @@ CREATE TABLE IF NOT EXISTS job_def (
     after_on        TEXT NOT NULL DEFAULT 'success',
     enabled         INTEGER NOT NULL DEFAULT 1,
     description     TEXT,
-    created_at      TEXT
+    created_at      TEXT,
+    remote_run      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS schedule (
@@ -309,6 +324,38 @@ CREATE TABLE IF NOT EXISTS engine_lock (
     heartbeat TEXT NOT NULL,
     stop_requested INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS web_user (
+    email TEXT PRIMARY KEY COLLATE NOCASE,
+    role  TEXT NOT NULL CHECK (role IN ('operator', 'viewer'))
+);
+
+CREATE TABLE IF NOT EXISTS web_audit (
+    id     INTEGER PRIMARY KEY,
+    ts     TEXT NOT NULL,
+    email  TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL,
+    result TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS screen_helper (
+    queue       TEXT PRIMARY KEY,
+    host        TEXT NOT NULL,
+    pid         INTEGER NOT NULL,
+    heartbeat   TEXT NOT NULL,
+    watch_until TEXT
+);
+
+CREATE TABLE IF NOT EXISTS screen_watcher (
+    queue TEXT NOT NULL,
+    email TEXT NOT NULL COLLATE NOCASE,
+    until TEXT NOT NULL,
+    PRIMARY KEY (queue, email)
+);
+
+CREATE INDEX IF NOT EXISTS ix_web_audit_who ON web_audit(email, action, ts);
+CREATE INDEX IF NOT EXISTS ix_web_audit_ts ON web_audit(ts);
 """
 
 
@@ -376,6 +423,8 @@ def init_db(con: sqlite3.Connection) -> None:
                 con.execute(stmt)
         if "stop_requested" not in [r["name"] for r in con.execute("PRAGMA table_info(engine_lock)")]:  # v1 -> v2
             con.execute("ALTER TABLE engine_lock ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0")
+        if "remote_run" not in [r["name"] for r in con.execute("PRAGMA table_info(job_def)")]:  # v2 -> v3
+            con.execute("ALTER TABLE job_def ADD COLUMN remote_run INTEGER NOT NULL DEFAULT 0")
         con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -392,7 +441,7 @@ JOB_DEFAULTS = {
     "queue": "default", "priority": 5, "timeout_sec": 3600, "max_retry": 0,
     "retry_delay_sec": 60, "retry_backoff": 2.0, "dedup_policy": "skip",
     "missed_policy": "run_once", "after_job": None, "after_on": "success",
-    "enabled": 1, "description": None,
+    "enabled": 1, "description": None, "remote_run": 0,
 }
 
 PARAM_TEMPLATES = {
@@ -526,7 +575,7 @@ def _row_to_job(con, row) -> dict:
 def get_job(con, name: str) -> dict:
     row = con.execute("SELECT * FROM job_def WHERE name=?", (name,)).fetchone()
     if row is None:
-        raise OrchError(f"job {name!r} not found")
+        raise NotFound(f"job {name!r} not found")
     return _row_to_job(con, row)
 
 
@@ -564,6 +613,7 @@ def create_job(con, name: str, job_type: str, params: dict, schedules=(), **fiel
     f["after_job"] = f["after_job"] or None
     f["description"] = f["description"] or None
     f["enabled"] = 1 if f["enabled"] else 0
+    f["remote_run"] = 1 if f["remote_run"] else 0
     _validate_fields(f)
     params = validate_params(job_type, params)
     now = now_dt()
@@ -592,13 +642,14 @@ def update_job(con, name: str, *, job_type: str | None = None, params: dict | No
     with tx(con):
         row = con.execute("SELECT * FROM job_def WHERE name=?", (name,)).fetchone()
         if row is None:
-            raise OrchError(f"job {name!r} not found")
+            raise NotFound(f"job {name!r} not found")
         f = {k: row[k] for k in JOB_DEFAULTS}
         f.update({k: v for k, v in fields.items() if v is not None})
         for key in ("after_job", "description"):  # "" clears
             if key in fields and fields[key] == "":
                 f[key] = None
         f["enabled"] = 1 if f["enabled"] else 0
+        f["remote_run"] = 1 if f["remote_run"] else 0
         _validate_fields(f)
         new_type = job_type or row["job_type"]
         new_params = validate_params(new_type, params if params is not None else json.loads(row["params"]))
@@ -629,7 +680,7 @@ def set_enabled(con, name: str, enabled: bool) -> dict:
     with tx(con):
         row = con.execute("SELECT id FROM job_def WHERE name=?", (name,)).fetchone()
         if row is None:
-            raise OrchError(f"job {name!r} not found")
+            raise NotFound(f"job {name!r} not found")
         con.execute("UPDATE job_def SET enabled=? WHERE id=?", (1 if enabled else 0, row["id"]))
         if enabled:
             _reanchor_schedules(con, row["id"], now)
@@ -640,7 +691,7 @@ def delete_job(con, name: str) -> None:
     with tx(con):
         row = con.execute("SELECT id FROM job_def WHERE name=?", (name,)).fetchone()
         if row is None:
-            raise OrchError(f"job {name!r} not found")
+            raise NotFound(f"job {name!r} not found")
         deps = [r[0] for r in con.execute("SELECT name FROM job_def WHERE after_job=? ORDER BY name", (name,))]
         if deps:
             raise OrchError(f"job {name!r} is referenced by after_job of: {', '.join(deps)} "
@@ -654,7 +705,7 @@ def delete_job(con, name: str) -> None:
 
 RUN_STATUSES = ("Pending", "Running", "Succeeded", "Failed", "Dead", "Cancelled", "Skipped")
 FINAL_STATUSES = ("Succeeded", "Failed", "Dead", "Cancelled", "Skipped")
-DEDUP_BYPASS_TRIGGERS = ("manual", "retry")
+DEDUP_BYPASS_TRIGGERS = ("manual", "retry", "web")
 
 
 def add_log(con, run_id: int, level: str, message: str) -> None:
@@ -696,7 +747,7 @@ def enqueue(con, name: str, trigger: str = "manual", scheduled_at: str | None = 
     with tx(con):
         job = con.execute("SELECT * FROM job_def WHERE name=?", (name,)).fetchone()
         if job is None:
-            raise OrchError(f"job {name!r} not found")
+            raise NotFound(f"job {name!r} not found")
         return _enqueue(con, job, trigger, scheduled_at)
 
 
@@ -735,24 +786,31 @@ def claim_next(con, queue: str):
 def cancel_run(con, run_id: int) -> str:
     """Pending -> Cancelled now; Running -> cancel_requested=1 (engine kills it). Returns resulting state."""
     with tx(con):
-        row = con.execute("SELECT status FROM job_run WHERE id=?", (run_id,)).fetchone()
-        if row is None:
-            raise OrchError(f"run #{run_id} not found")
-        if row["status"] == "Pending":
-            con.execute("UPDATE job_run SET status='Cancelled', finished_at=?, error='cancelled by user' WHERE id=?",
-                        (now_str(), run_id))
-            add_log(con, run_id, "WARN", "cancelled while pending")
-            return "Cancelled"
-        if row["status"] == "Running":
-            con.execute("UPDATE job_run SET cancel_requested=1 WHERE id=?", (run_id,))
-            return "cancel requested"
-        raise OrchError(f"run #{run_id} already finished ({row['status']})")
+        return _cancel_run(con, run_id)
+
+
+def _cancel_run(con, run_id: int, by: str = "user") -> str:
+    """cancel_run body. Caller holds the transaction."""
+    row = con.execute("SELECT status FROM job_run WHERE id=?", (run_id,)).fetchone()
+    if row is None:
+        raise NotFound(f"run #{run_id} not found")
+    if row["status"] == "Pending":
+        con.execute("UPDATE job_run SET status='Cancelled', finished_at=?, error=? WHERE id=?",
+                    (now_str(), f"cancelled by {by}", run_id))
+        add_log(con, run_id, "WARN", "cancelled while pending" + ("" if by == "user" else f" (by {by})"))
+        return "Cancelled"
+    if row["status"] == "Running":
+        con.execute("UPDATE job_run SET cancel_requested=1 WHERE id=?", (run_id,))
+        if by != "user":
+            add_log(con, run_id, "WARN", f"cancel requested by {by}")
+        return "cancel requested"
+    raise OrchError(f"run #{run_id} already finished ({row['status']})")
 
 
 def get_run(con, run_id: int) -> dict:
     row = con.execute("SELECT * FROM job_run WHERE id=?", (run_id,)).fetchone()
     if row is None:
-        raise OrchError(f"run #{run_id} not found")
+        raise NotFound(f"run #{run_id} not found")
     return dict(row)
 
 
@@ -767,9 +825,177 @@ def list_runs(con, queue: str | None = None, status: str | None = None, job: str
     return [dict(r) for r in con.execute(sql, (*args, limit))]
 
 
-def get_logs(con, run_id: int, after_id: int = 0) -> list[dict]:
+def get_logs(con, run_id: int, after_id: int = 0, output: bool = True, limit: int | None = None) -> list[dict]:
+    """Log lines of a run after `after_id`; `output=False` leaves out the job's own output (level OUT);
+    `limit` caps the lines read (the web pages through a long log instead of loading all of it per poll)."""
     return [dict(r) for r in con.execute(
-        "SELECT id, ts, level, message FROM run_log WHERE run_id=? AND id>? ORDER BY id", (run_id, after_id))]
+        "SELECT id, ts, level, message FROM run_log WHERE run_id=? AND id>?" + ("" if output else " AND level<>'OUT'")
+        + " ORDER BY id LIMIT ?", (run_id, after_id, -1 if limit is None else limit))]
+
+
+# ---------------------------------------------------------------------------
+# Web access: roles, remote run/cancel with audit (Phase 2; orch_web.py only calls these)
+# ---------------------------------------------------------------------------
+
+WEB_ROLES = ("operator", "viewer")
+
+
+def _web_email(email: str) -> str:
+    email = (email or "").strip().lower()
+    if "@" not in email or any(c.isspace() for c in email):
+        raise OrchError(f"invalid email {email!r}")
+    return email
+
+
+def set_web_user(con, email: str, role: str) -> None:
+    if role not in WEB_ROLES:
+        raise OrchError(f"role must be one of {', '.join(WEB_ROLES)}")
+    email = _web_email(email)
+    with tx(con):
+        con.execute("INSERT INTO web_user(email, role) VALUES(?,?) ON CONFLICT(email) DO UPDATE SET role=excluded.role",
+                    (email, role))
+
+
+def delete_web_user(con, email: str) -> None:
+    with tx(con):
+        if con.execute("DELETE FROM web_user WHERE email=?", (_web_email(email),)).rowcount == 0:
+            raise OrchError(f"web user {email!r} not found")
+
+
+def list_web_users(con) -> list[dict]:
+    return [dict(r) for r in con.execute("SELECT email, role FROM web_user ORDER BY email")]
+
+
+def web_role(con, email: str) -> str:
+    """Role of a signed-in web user; anyone not listed is a viewer."""
+    row = con.execute("SELECT role FROM web_user WHERE email=?", ((email or "").strip().lower(),)).fetchone()
+    return row["role"] if row else "viewer"
+
+
+AUDIT_TARGET_MAX = 200  # a target comes from the URL (job name): kept to this many characters
+
+
+def _audit_target(target) -> str:
+    return str(target)[:AUDIT_TARGET_MAX]
+
+
+def _web_audit(con, email: str, action: str, target, result: str) -> None:
+    con.execute("INSERT INTO web_audit(ts, email, action, target, result) VALUES(?,?,?,?,?)",
+                (now_str(), email, action, _audit_target(target), result))
+
+
+DENIED_AUDIT_EVERY = 60  # the same denial (email, target, reason) is written at most once per this many seconds
+DENIED_AUDIT_MAX = 10  # and one email gets at most this many denied rows per DENIED_AUDIT_EVERY, whatever the target
+
+
+def _denial_recent(con, email: str, target, result: str) -> bool:
+    """True when this denial need not be written: an identical one is recent, or this email already has
+    DENIED_AUDIT_MAX denials in the window (a script trying new job names or run ids)."""
+    since = add_seconds(now_str(), -DENIED_AUDIT_EVERY)
+    rows = [(r["target"], r["result"]) for r in con.execute(
+        "SELECT target, result FROM web_audit WHERE email=? AND action='denied' AND ts>=? LIMIT ?",
+        (email, since, DENIED_AUDIT_MAX))]
+    return len(rows) >= DENIED_AUDIT_MAX or (_audit_target(target), result) in rows
+
+
+def _audit_denied(con, email: str, target, result: str) -> None:
+    """Audit a refusal unless _denial_recent: a script repeating forbidden requests must not grow web_audit
+    without bound. Caller holds the transaction."""
+    if not _denial_recent(con, email, target, result):
+        _web_audit(con, email, "denied", target, result)
+
+
+def _require_operator(con, email: str, target, what: str) -> None:
+    """Raise PermissionDenied (audited) unless `email` is an operator. Checked by reading first, so a viewer's
+    request takes the DB write lock only when its denial is due to be recorded."""
+    if web_role(con, email) == "operator":
+        return
+    reason = "permission denied: operator role required"
+    if not _denial_recent(con, email, target, f"{what}: {reason}"):
+        with tx(con):
+            _audit_denied(con, email, target, f"{what}: {reason}")
+    raise PermissionDenied(reason)
+
+
+def web_logs(con, run_id: int, role: str, after_id: int = 0, limit: int | None = None) -> tuple[list[dict], bool]:
+    """Log lines a web user may read, and whether the job's output was left out. An operator reads everything;
+    anyone else (viewer, --no-auth) reads Orch's own lines but not the job's output, which can hold customer data
+    such as sql result rows (owner decision 2026-11-28, like the videos and the live view)."""
+    show = role == "operator"
+    return get_logs(con, run_id, after_id, output=show, limit=limit), not show
+
+
+AUDIT_DAYS_DEFAULT = 365
+
+
+def audit_days() -> int:
+    """How long web_audit rows are kept: ORCH_AUDIT_DAYS (whole days >= 1), default AUDIT_DAYS_DEFAULT."""
+    raw = os.environ.get("ORCH_AUDIT_DAYS", "").strip()
+    if not raw:
+        return AUDIT_DAYS_DEFAULT
+    if not re.fullmatch(r"[0-9]{1,6}", raw) or int(raw) < 1:
+        raise OrchError(f"ORCH_AUDIT_DAYS must be a whole number of days >= 1, got {raw[:20]!r}")
+    return int(raw)
+
+
+def prune_web_audit(con, days: int, now: dt.datetime | None = None) -> int:
+    """Delete web_audit rows older than `days` (they hold e-mail addresses: owner decision 2026-11-28 keeps
+    them a year by default). Returns rows deleted."""
+    if days < 1:
+        raise OrchError("web audit retention must be at least 1 day")
+    cutoff = fmt_ts((now or now_dt()) - dt.timedelta(days=days))
+    with tx(con):
+        return con.execute("DELETE FROM web_audit WHERE ts < ?", (cutoff,)).rowcount
+
+
+def run_status_counts(con, since: str) -> dict[str, int]:
+    """{status: runs} of the runs finished at or after `since`, plus every Running and Pending run: the web
+    overview's "today" tiles (the page's own run list holds only the latest runs)."""
+    return {r["status"]: r["n"] for r in con.execute(
+        "SELECT status, COUNT(*) AS n FROM job_run WHERE status IN ('Running', 'Pending') OR finished_at >= ?"
+        " GROUP BY status", (since,)).fetchall()}
+
+
+def list_web_audit(con, limit: int = 100) -> list[dict]:
+    return [dict(r) for r in con.execute("SELECT * FROM web_audit ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+def web_enqueue(con, name: str, email: str) -> tuple[int, str]:
+    """Queue a run from the web: operator only, job enabled with remote_run=1. Denials are audited too."""
+    _require_operator(con, email, name, "run")
+    with tx(con):
+        job = con.execute("SELECT * FROM job_def WHERE name=?", (name,)).fetchone()
+        if job is None:
+            error = NotFound(f"job {name!r} not found")
+        elif not job["remote_run"]:
+            error = OrchError(f"job {name!r} does not allow remote run (turn on remote_run on the machine)")
+        elif not job["enabled"]:
+            error = OrchError(f"job {name!r} is disabled")
+        else:
+            error = None
+            rid, status = _enqueue(con, job, "web")
+            add_log(con, rid, "INFO", "queued from web")  # who: web_audit only (viewers read run logs)
+            _web_audit(con, email, "run", name, f"#{rid} {status}")
+        if error:
+            _audit_denied(con, email, name, f"run: {error}")
+    if error:
+        raise error
+    return rid, status
+
+
+def web_cancel(con, run_id: int, email: str) -> str:
+    """Cancel a run from the web: operator only (any job: cancelling starts nothing). Denials are audited."""
+    _require_operator(con, email, run_id, "cancel")
+    with tx(con):
+        try:
+            result, error = _cancel_run(con, run_id, by="web"), None  # the email goes to web_audit only
+            _web_audit(con, email, "cancel", run_id, result)
+        except OrchError as e:
+            error = e
+            _audit_denied(con, email, run_id, f"cancel: {e}")
+    if error:
+        raise error
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -875,11 +1101,13 @@ class WinJob:
     """Windows Job Object containing a run's process tree.
 
     `taskkill /T` follows parent pids, so a grandchild whose parent already exited escapes it;
-    every descendant stays in the job, so TerminateJobObject still reaches it. No
+    every descendant stays in the job, so TerminateJobObject still reaches it. By default no
     KILL_ON_JOB_CLOSE: a normal exit or an engine crash must not kill leftover processes.
+    `kill_on_close=True` (the screen helper's ffmpeg) does the opposite: when the last handle closes,
+    including when its owner dies, everything in the job is killed.
     """
 
-    def __init__(self, proc: subprocess.Popen):
+    def __init__(self, proc: subprocess.Popen, kill_on_close: bool = False):
         import ctypes
         from ctypes import wintypes
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -892,10 +1120,37 @@ class WinJob:
         self.handle = k32.CreateJobObjectW(None, None)
         if not self.handle:
             raise OSError(ctypes.get_last_error(), "CreateJobObject failed")
+        if kill_on_close:
+            self._set_kill_on_close(ctypes, wintypes)
         if not k32.AssignProcessToJobObject(self.handle, int(proc._handle)):
             err = ctypes.get_last_error()
             self.close()
             raise OSError(err, "AssignProcessToJobObject failed")
+
+    def _set_kill_on_close(self, ctypes, wintypes) -> None:
+        class IoCounters(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ulonglong) for n in ("r_ops", "w_ops", "o_ops", "r_bytes", "w_bytes", "o_bytes")]
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BasicLimits), ("IoInfo", IoCounters),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        info = ExtendedLimits()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        k32 = self._k32
+        k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        if not k32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):  # Extended
+            err = ctypes.get_last_error()
+            self.close()
+            raise OSError(err, "SetInformationJobObject failed")
 
     def terminate(self) -> None:
         if self.handle:
@@ -1357,10 +1612,15 @@ def recover(con, queue: str) -> list[int]:
 
 def setup_engine_logging(queue: str) -> str:
     """Log to stdout (if any) and logs/engine-<queue>.log next to the DB."""
+    return setup_file_logging(f"engine-{re.sub(r'[^A-Za-z0-9_.-]', '_', queue)}")
+
+
+def setup_file_logging(stem: str) -> str:
+    """Log to stdout (if any) and logs/<stem>.log next to the DB; returns the log path."""
     from logging.handlers import RotatingFileHandler
     log_dir = os.path.join(os.path.dirname(db_path()), "logs")
     os.makedirs(log_dir, exist_ok=True)
-    path = os.path.join(log_dir, f"engine-{re.sub(r'[^A-Za-z0-9_.-]', '_', queue)}.log")
+    path = os.path.join(log_dir, f"{stem}.log")
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s [%(threadName)s] %(message)s", "%Y-%m-%d %H:%M:%S")
     log.handlers.clear()
     log.setLevel(logging.INFO)
@@ -1434,6 +1694,489 @@ def run_engine(queue: str, poll: float = 1.0) -> int:
         con.close()
         log.info("engine for queue %r stopped", queue)
     return EXIT_LOCK_LOST if state["lost"] else 0
+
+
+# ---------------------------------------------------------------------------
+# Screen helper (Phase 2B): `orch.py screen --queue Q` in the signed-in user's session. It only reads
+# job_run, so the engine is unchanged; if the helper is down the queue runs as usual, just unrecorded.
+# ---------------------------------------------------------------------------
+
+SCREEN_STALE_SEC = 30
+SCREEN_HEARTBEAT_EVERY = 5.0
+
+
+def find_ffmpeg() -> str:
+    """ffmpeg.exe from $ORCH_FFMPEG, else PATH. Orch does not ship ffmpeg (its usual builds are GPL)."""
+    configured = os.environ.get("ORCH_FFMPEG", "").strip()
+    if configured:
+        if not os.path.isfile(configured):
+            raise OrchError(f"ORCH_FFMPEG {configured!r} is not a file")
+        return os.path.abspath(configured)
+    found = shutil.which("ffmpeg")
+    if not found:
+        raise OrchError("ffmpeg not found: install it (e.g. winget install Gyan.FFmpeg) and reopen the terminal,"
+                        " or set ORCH_FFMPEG to the full path of ffmpeg.exe")
+    return os.path.abspath(found)
+
+
+def session_id() -> int | None:
+    """Windows session of this process (0 = services / SYSTEM, which have no desktop); None if unknown."""
+    if not IS_WIN:
+        return None
+    import ctypes
+    from ctypes import wintypes
+    sid = wintypes.DWORD()
+    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
+        return None
+    return sid.value
+
+
+def check_screen_session(sid: int | None) -> None:
+    if not IS_WIN:
+        raise OrchError("screen capture is Windows only")
+    if sid == 0:
+        raise OrchError("screen capture needs the signed-in user's session: session 0 (SYSTEM / boot engine)"
+                        " has no desktop; install the helper with a logon trigger")
+
+
+def acquire_screen_helper(con, queue: str, host: str, pid: int) -> None:
+    """One helper per queue, like the engine lock (a dead helper of this host is taken over at once)."""
+    with tx(con):
+        row = con.execute("SELECT * FROM screen_helper WHERE queue=?", (queue,)).fetchone()
+        fresh_after = fmt_ts(now_dt() - dt.timedelta(seconds=SCREEN_STALE_SEC))
+        dead = row and row["host"] == host and not pid_alive(row["pid"])
+        if row and (row["host"], row["pid"]) != (host, pid) and row["heartbeat"] > fresh_after and not dead:
+            raise OrchError(f"a screen helper for queue {queue!r} is already running "
+                            f"(host {row['host']}, pid {row['pid']}, heartbeat {row['heartbeat']})")
+        con.execute("INSERT OR REPLACE INTO screen_helper(queue, host, pid, heartbeat, watch_until)"
+                    " VALUES(?,?,?,?,?)", (queue, host, pid, now_str(), row["watch_until"] if row else None))
+
+
+def heartbeat_screen_helper(con, queue: str, host: str, pid: int) -> bool:
+    """Refresh our row. False if another helper took it over."""
+    return con.execute("UPDATE screen_helper SET heartbeat=? WHERE queue=? AND host=? AND pid=?",
+                       (now_str(), queue, host, pid)).rowcount > 0
+
+
+def release_screen_helper(con, queue: str, host: str, pid: int) -> None:
+    con.execute("DELETE FROM screen_helper WHERE queue=? AND host=? AND pid=?", (queue, host, pid))
+
+
+def screen_helper_states(con) -> list[dict]:
+    """Per queue with a helper row: is it running (fresh heartbeat) and is someone watching the live view?"""
+    now = now_str()
+    fresh_after = fmt_ts(now_dt() - dt.timedelta(seconds=SCREEN_STALE_SEC))
+    return [{"queue": r["queue"], "running": r["heartbeat"] > fresh_after, "host": r["host"], "pid": r["pid"],
+             "heartbeat": r["heartbeat"], "watching": bool(r["watch_until"] and r["watch_until"] > now)}
+            for r in con.execute("SELECT * FROM screen_helper ORDER BY queue").fetchall()]
+
+
+# F4: record the queue's Running run; keep the video only if the run ends Failed/Dead. A file being
+# recorded (or not yet decided, e.g. its helper died) is `run-<id>-<n>.rec.mp4`; keeping renames it to
+# `run-<id>-<n>.mp4`. The files themselves say which runs have a video (no DB column).
+VIDEO_FPS = 5
+VIDEO_MIN_FREE_MB = 2000
+VIDEO_DAYS_DEFAULT = 7
+VIDEO_EXTRA_SEC = 60            # -t = job timeout + this, in case the helper hangs
+VIDEO_NO_TIMEOUT_SEC = 4 * 3600  # length cap for jobs with timeout 0 (unlimited)
+VIDEO_STOP_GRACE = 5.0
+VIDEO_EXPIRE_EVERY = 3600.0
+VIDEO_KEEP_STATUSES = ("Failed", "Dead")
+_VIDEO_RE = re.compile(r"^run-(\d+)-(\d+)(\.rec)?\.mp4$")
+
+
+def videos_dir() -> str:
+    return os.path.join(os.path.dirname(db_path()), "videos")
+
+
+def video_days() -> int:
+    raw = os.environ.get("ORCH_VIDEO_DAYS", "").strip()
+    if not raw:
+        return VIDEO_DAYS_DEFAULT
+    if not raw.isdigit() or int(raw) < 1:
+        raise OrchError(f"ORCH_VIDEO_DAYS must be a whole number of days >= 1, got {raw!r}")
+    return int(raw)
+
+
+def video_files() -> list[tuple[int, int, bool, str]]:
+    """(run_id, n, still_recording, path) of each video file, ordered by run and part."""
+    try:
+        names = os.listdir(videos_dir())
+    except FileNotFoundError:
+        return []
+    found = [(int(m[1]), int(m[2]), bool(m[3]), os.path.join(videos_dir(), name))
+             for name in names if (m := _VIDEO_RE.match(name))]
+    return sorted(found)
+
+
+def video_command(ffmpeg: str, path: str, seconds: int) -> list[str]:
+    # Still playable up to about its last second when ffmpeg is killed (helper killed, 'q' ignored), checked
+    # with ffmpeg 9.1 (design 9.12): zerolatency drops x264's ~8 s lookahead, a fragment is cut every second
+    # whatever the keyframes, and -flush_packets writes each one to disk at once (without it a killed file
+    # keeps only whole 256 KB buffers, the first ~6 s gave a 36-byte, unplayable file). A keyframe every
+    # 10 s keeps seeking on a phone usable.
+    return [ffmpeg, "-hide_banner", "-nostats", "-loglevel", "error", "-y",
+            "-f", "gdigrab", "-framerate", str(VIDEO_FPS), "-i", "desktop", "-t", str(seconds),
+            "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",  # libx264 with yuv420p needs an even width and height
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", str(VIDEO_FPS * 10),
+            "-crf", "32", "-pix_fmt", "yuv420p",
+            "-movflags", "+empty_moov+default_base_moof", "-frag_duration", "1000000", "-flush_packets", "1", path]
+
+
+def video_seconds(timeout_sec: int | None) -> int:
+    return (timeout_sec if timeout_sec and timeout_sec > 0 else VIDEO_NO_TIMEOUT_SEC) + VIDEO_EXTRA_SEC
+
+
+def _remove_file(path: str) -> bool:
+    try:
+        os.remove(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        log.warning("cannot delete %s: %s", path, e)
+        return False
+
+
+def settle_videos(con) -> None:
+    """Decide every undecided recording of a finished run: Failed/Dead keep it (renamed, noted in the run's
+    log), any other status (Succeeded, Cancelled, Skipped, back to Pending) deletes it. A recording whose run
+    is gone (pruned) is deleted too; one whose run is still Running is left alone. Any queue's helper decides
+    any queue's files (run ids are unique), so files of a queue whose helper never comes back are not stranded."""
+    for run_id, _n, recording, path in video_files():
+        if not recording:
+            continue
+        run = con.execute("SELECT status FROM job_run WHERE id=?", (run_id,)).fetchone()
+        if run is not None and run["status"] == "Running":
+            continue
+        if run is None or run["status"] not in VIDEO_KEEP_STATUSES:
+            if _remove_file(path):
+                log.info("deleted recording %s (run %s)", os.path.basename(path),
+                         run["status"] if run else "pruned")
+            continue
+        kept = path[:-len(".rec.mp4")] + ".mp4"
+        try:
+            os.replace(path, kept)
+        except FileNotFoundError:
+            continue  # another queue's helper decided it first (and logged it)
+        except OSError as e:
+            log.warning("cannot keep %s (retried later): %s", path, e)
+            continue
+        with tx(con):
+            add_log(con, run_id, "INFO", f"screen recording kept: {os.path.basename(kept)}")
+        log.info("kept recording %s (run %s)", os.path.basename(kept), run["status"])
+
+
+def expire_videos(con, days: int, now: float | None = None) -> int:
+    """Delete videos older than `days` or whose run was pruned, kept or still undecided (an undecided file
+    the retention outlived must not stay forever), but never the recording of a Running run. Returns files
+    deleted."""
+    cutoff = (time.time() if now is None else now) - days * 86400
+    removed = 0
+    for run_id, _n, recording, path in video_files():
+        try:
+            expired = os.path.getmtime(path) < cutoff
+        except FileNotFoundError:
+            continue
+        run = con.execute("SELECT status FROM job_run WHERE id=?", (run_id,)).fetchone()
+        if recording and (not expired or (run is not None and run["status"] == "Running")):
+            continue  # settle_videos decides it
+        if expired or run is None:
+            removed += _remove_file(path)
+    return removed
+
+
+def _queue_file_stem(queue: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", queue)
+
+
+class _Ffmpeg:
+    """One ffmpeg process of the helper: stderr to logs/ffmpeg-<queue>.log, in a kill-on-close Job Object
+    so it dies with the helper, stopped with 'q' (ffmpeg's own key, which finishes the output file)."""
+
+    def __init__(self, cmd: list[str], queue: str):
+        log_dir = os.path.join(os.path.dirname(db_path()), "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        self.log_name = f"ffmpeg-{_queue_file_stem(queue)}.log"
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW if IS_WIN else 0
+        with open(os.path.join(log_dir, self.log_name), "ab") as err:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err,
+                                         creationflags=flags)
+        self.job = None
+        if IS_WIN:
+            try:
+                self.job = WinJob(self.proc, kill_on_close=True)
+            except OSError as e:
+                # outside the job it would outlive a dead helper (the live view has no -t): do not run it at all
+                kill_tree(self.proc.pid, self.proc)
+                self.proc.stdin.close()
+                raise OSError(f"ffmpeg not started: cannot put it in a kill-on-close Job Object ({e})") from e
+
+    @property
+    def pid(self) -> int:
+        return self.proc.pid
+
+    def exited(self) -> int | None:
+        """Exit code if ffmpeg has ended by itself, else None."""
+        return self.proc.poll()
+
+    def stop(self) -> None:
+        """'q', then kill after VIDEO_STOP_GRACE seconds."""
+        try:
+            self.proc.stdin.write(b"q")
+            self.proc.stdin.flush()
+        except OSError:
+            pass  # already exited
+        try:
+            self.proc.wait(VIDEO_STOP_GRACE)
+        except subprocess.TimeoutExpired:
+            log.warning("ffmpeg (pid %d) did not stop within %.0f s: killing it", self.proc.pid, VIDEO_STOP_GRACE)
+            kill_tree(self.proc.pid, self.proc, self.job)
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        if self.job is not None:
+            self.job.close()
+
+
+def _free_mb(folder: str) -> int:
+    return shutil.disk_usage(folder).free // (1024 * 1024)
+
+
+def _running_run(con, queue: str):
+    return con.execute("SELECT r.id, j.timeout_sec FROM job_run r LEFT JOIN job_def j ON j.id=r.job_id"
+                       " WHERE r.queue=? AND r.status='Running' ORDER BY r.id LIMIT 1", (queue,)).fetchone()
+
+
+class ScreenRecorder:
+    """Records the queue's Running run with ffmpeg (one at a time, the queue is serial). When that run
+    is no longer Running, ffmpeg is stopped and `settle_videos` keeps or deletes the file. A run is
+    recorded at most once per helper process: if ffmpeg ends early (error, length cap) it is not restarted."""
+
+    def __init__(self, con, queue: str, ffmpeg: str):
+        self.con, self.queue, self.ffmpeg = con, queue, ffmpeg
+        self.run_id: int | None = None  # run being (or already) recorded by this helper
+        self.ff: _Ffmpeg | None = None
+
+    def tick(self) -> None:
+        run = _running_run(self.con, self.queue)
+        if self.run_id is not None and (run is None or run["id"] != self.run_id):
+            self.stop()
+            self.run_id = None
+            settle_videos(self.con)
+        if self.ff is not None and (code := self.ff.exited()) is not None:
+            log.warning("ffmpeg recording run #%d exited by itself (code %s), see logs/%s",
+                        self.run_id, code, self.ff.log_name)
+            self.ff.stop()
+            self.ff = None
+        if self.ff is not None and (free_mb := _free_mb(videos_dir())) < VIDEO_MIN_FREE_MB:
+            # the disk filled up during the job: stop with 'q' so the part already recorded stays playable and
+            # is decided as usual, before videos starve orch.db (same disk) of space
+            self.stop()
+            with tx(self.con):
+                add_log(self.con, self.run_id, "WARN", f"screen recording stopped: {free_mb} MB free on the disk of"
+                        f" {videos_dir()}, needs {VIDEO_MIN_FREE_MB} MB")
+        if run is not None and self.run_id is None:
+            self.run_id = run["id"]
+            self._start(run["id"], run["timeout_sec"])
+
+    def _start(self, run_id: int, timeout_sec: int | None) -> None:
+        folder = videos_dir()
+        os.makedirs(folder, exist_ok=True)
+        free_mb = _free_mb(folder)
+        if free_mb < VIDEO_MIN_FREE_MB:
+            with tx(self.con):
+                add_log(self.con, run_id, "WARN", f"screen recording skipped: {free_mb} MB free on the disk of"
+                        f" {folder}, needs {VIDEO_MIN_FREE_MB} MB")
+            return
+        n = 1 + max((part for r, part, _rec, _p in video_files() if r == run_id), default=0)
+        path = os.path.join(folder, f"run-{run_id}-{n}.rec.mp4")
+        try:
+            self.ff = _Ffmpeg(video_command(self.ffmpeg, path, video_seconds(timeout_sec)), self.queue)
+        except OSError as e:
+            log.error("cannot start ffmpeg for run #%d: %s", run_id, e)
+            return
+        log.info("recording run #%d to %s (ffmpeg pid %d)", run_id, os.path.basename(path), self.ff.pid)
+
+    def stop(self) -> None:
+        if self.ff is not None:
+            self.ff.stop()
+            self.ff = None
+
+
+# F5: a still image of the desktop, refreshed while an operator watches and the queue has a Running run.
+LIVE_WATCH_SEC = 30       # each request of the live view keeps it on this long
+LIVE_RETRY_SEC = 30       # wait before restarting an ffmpeg that ended by itself while watched
+LIVE_FPS = "0.5"
+LIVE_WIDTH = 1280
+
+
+def screen_dir() -> str:
+    return os.path.join(os.path.dirname(db_path()), "screen")
+
+
+def live_image_path(queue: str) -> str:
+    return os.path.join(screen_dir(), f"{_queue_file_stem(queue)}.jpg")
+
+
+def live_command(ffmpeg: str, path: str) -> list[str]:
+    return [ffmpeg, "-hide_banner", "-nostats", "-loglevel", "error", "-y",
+            "-f", "gdigrab", "-framerate", LIVE_FPS, "-i", "desktop", "-vf", f"scale={LIVE_WIDTH}:-2",
+            "-q:v", "8", "-update", "1", "-atomic_writing", "1", path]  # write a new file, then rename over
+
+
+def screen_watch(con, queue: str, email: str) -> dict:
+    """An operator looks at the live view of `queue`: keep it on for LIVE_WATCH_SEC more. Audited once per
+    viewing, not per frame: each operator's own watch is kept in screen_watcher, and a `screen` row is written
+    when it starts (no watch of this operator, or it had expired). A viewer's request is denied and audited."""
+    _require_operator(con, email, queue, "screen")
+    with tx(con):
+        now = now_str()
+        row = con.execute("SELECT watch_until FROM screen_helper WHERE queue=?", (queue,)).fetchone()
+        if row is not None:
+            con.execute("DELETE FROM screen_watcher WHERE until<=?", (now,))  # ended viewings
+            until = add_seconds(now, LIVE_WATCH_SEC)
+            if con.execute("UPDATE screen_watcher SET until=? WHERE queue=? AND email=?",
+                           (until, queue, email)).rowcount == 0:
+                con.execute("INSERT INTO screen_watcher(queue, email, until) VALUES(?,?,?)", (queue, email, until))
+                _web_audit(con, email, "screen", queue, "live view started")
+            con.execute("UPDATE screen_helper SET watch_until=? WHERE queue=?", (until, queue))
+    state = next((s for s in screen_helper_states(con) if s["queue"] == queue), None)
+    return {"helper_running": bool(state and state["running"]),
+            "job_running": _running_run(con, queue) is not None}
+
+
+def kept_videos() -> dict[int, list[int]]:
+    """{run_id: [part numbers]} of the kept (decided) videos."""
+    kept: dict[int, list[int]] = {}
+    for run_id, n, recording, _path in video_files():
+        if not recording:
+            kept.setdefault(run_id, []).append(n)
+    return kept
+
+
+def web_video(con, run_id: int, n: int, email: str) -> str:
+    """Path of kept video part `n` of a run for an operator. The first request of each file by each
+    operator is audited (a player sends many Range requests per viewing); a viewer is denied and audited."""
+    name = f"run-{run_id}-{n}.mp4"
+    path = os.path.join(videos_dir(), name)
+    _require_operator(con, email, name, "video")
+    if not os.path.isfile(path):
+        raise NotFound(f"video {name} not found")  # an operator's miss: nothing to audit
+    if con.execute("SELECT 1 FROM web_audit WHERE action='video' AND email=? AND target=?",
+                   (email, name)).fetchone() is None:  # read first: a player's Range requests write nothing
+        with tx(con):
+            _web_audit(con, email, "video", name, "viewed")
+    return path
+
+
+class LiveView:
+    """Runs ffmpeg writing screen/<queue>.jpg while someone watches (watch_until in the future) and the
+    queue has a Running run; otherwise stops it and deletes the image."""
+
+    def __init__(self, con, queue: str, ffmpeg: str):
+        self.con, self.queue, self.ffmpeg = con, queue, ffmpeg
+        self.ff: _Ffmpeg | None = None
+        self.retry_at = 0.0
+
+    def tick(self) -> None:
+        row = self.con.execute("SELECT watch_until FROM screen_helper WHERE queue=?", (self.queue,)).fetchone()
+        watched = bool(row and row["watch_until"] and row["watch_until"] > now_str())
+        wanted = watched and _running_run(self.con, self.queue) is not None
+        if self.ff is not None and (code := self.ff.exited()) is not None:
+            log.warning("ffmpeg of the live view exited by itself (code %s), see logs/%s: retry in %d s",
+                        code, self.ff.log_name, LIVE_RETRY_SEC)
+            self.stop()
+            self.retry_at = time.monotonic() + LIVE_RETRY_SEC
+        if wanted and self.ff is None and time.monotonic() >= self.retry_at:
+            os.makedirs(screen_dir(), exist_ok=True)
+            try:
+                self.ff = _Ffmpeg(live_command(self.ffmpeg, live_image_path(self.queue)), self.queue)
+            except OSError as e:
+                log.error("cannot start ffmpeg for the live view: %s", e)
+                self.retry_at = time.monotonic() + LIVE_RETRY_SEC
+                return
+            log.info("live view of queue %r on (ffmpeg pid %d)", self.queue, self.ff.pid)
+        elif not wanted and self.ff is not None:
+            self.stop()
+            log.info("live view of queue %r off (%s)", self.queue, "job ended" if watched else "nobody watching")
+        elif not wanted:
+            _remove_file(live_image_path(self.queue))  # a leftover of a helper that died
+
+    def stop(self) -> None:
+        if self.ff is not None:
+            self.ff.stop()
+            self.ff = None
+        _remove_file(live_image_path(self.queue))
+
+
+def run_screen_helper(queue: str, poll: float = 1.0) -> int:
+    # Log first: under Task Scheduler (pythonw, no console) the log file is the only place a refusal shows.
+    log_path = setup_file_logging(f"screen-{_queue_file_stem(queue)}")
+    try:
+        check_screen_session(session_id())
+        ffmpeg = find_ffmpeg()
+        days = video_days()
+    except OrchError as e:
+        log.error("screen helper for queue %r not started: %s", queue, e)
+        raise
+    import socket  # local import, as in run_engine
+    host, pid = socket.gethostname(), os.getpid()
+    con = connect()
+    try:
+        acquire_screen_helper(con, queue, host, pid)
+    except OrchError as e:
+        log.error("%s", e)
+        con.close()
+        return EXIT_LOCKED
+    log.info("screen helper for queue %r started (pid %d, ffmpeg %s, db %s, log %s, videos kept %d days)",
+             queue, pid, ffmpeg, db_path(), log_path, days)
+    recorder = ScreenRecorder(con, queue, ffmpeg)
+    live = LiveView(con, queue, ffmpeg)
+    stop = threading.Event()
+
+    def on_signal(signum, _frame):
+        if not stop.is_set():
+            log.warning("signal %s received: shutting down", signum)
+        stop.set()
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), on_signal)
+
+    lost = False
+    last_beat = time.monotonic()
+    last_expire = None
+    try:
+        while not stop.is_set():
+            try:
+                if last_expire is None or time.monotonic() - last_expire >= VIDEO_EXPIRE_EVERY:
+                    last_expire = time.monotonic()
+                    settle_videos(con)  # recordings a previous (or another queue's) helper left undecided
+                    if expired := expire_videos(con, days):
+                        log.info("deleted %d video(s) older than %d days or of pruned runs", expired, days)
+                recorder.tick()
+                live.tick()
+            except (sqlite3.Error, OSError):
+                log.exception("recording failed (retried next tick)")
+            if time.monotonic() - last_beat >= SCREEN_HEARTBEAT_EVERY:
+                last_beat = time.monotonic()
+                try:
+                    if not heartbeat_screen_helper(con, queue, host, pid):
+                        log.error("screen helper of queue %r was taken over by another helper: stopping", queue)
+                        lost = True
+                        break
+                except sqlite3.Error:
+                    log.exception("heartbeat failed")
+            stop.wait(poll)
+    finally:
+        recorder.stop()  # the file stays .rec.mp4: the next helper decides it once the run has finished
+        live.stop()
+        if not lost:
+            release_screen_helper(con, queue, host, pid)
+        con.close()
+        log.info("screen helper for queue %r stopped", queue)
+    return EXIT_LOCK_LOST if lost else 0
 
 
 # ---------------------------------------------------------------------------
@@ -1631,7 +2374,12 @@ def startup_task_name(queue: str) -> str:
     return f"Orch Engine ({queue})"
 
 
+def screen_task_name(queue: str) -> str:
+    return f"Orch Screen ({queue})"
+
+
 ENGINE_RELAUNCH_MIN = 5
+WEB_TASK_NAME = "Orch Web"
 
 
 def build_startup_script(queue: str, trigger: str, user: str | None = None) -> str:
@@ -1644,10 +2392,35 @@ def build_startup_script(queue: str, trigger: str, user: str | None = None) -> s
     """
     if trigger not in ("boot", "logon"):
         raise OrchError("--trigger must be boot or logon")
-    args = subprocess.list2cmdline([ORCH_FILE, "--db", db_path(), "engine", "--queue", queue])
+    return _task_script(f"start the engine of queue {queue!r} at {trigger}", startup_task_name(queue),
+                        ["engine", "--queue", queue], trigger, user)
+
+
+def build_web_startup_script(port: int) -> str:
+    """PowerShell that registers the 'Orch Web' task: `orch.py web --port N` as SYSTEM at boot.
+
+    Same settings as an engine task (no time limit, relaunch every ENGINE_RELAUNCH_MIN minutes); a second
+    copy cannot start because IgnoreNew skips it and the port is taken. No --no-auth: the task serves the
+    access mode, so it needs ORCH_WEB_TEAM / ORCH_WEB_AUD set machine-wide (setx /M) or it exits at once.
+    """
+    if not 1 <= port <= 65535:
+        raise OrchError("--port must be 1-65535")
+    return _task_script(f"start the web page on 127.0.0.1:{port} at boot", WEB_TASK_NAME,
+                        ["web", "--port", str(port)], "boot")
+
+
+def build_screen_startup_script(queue: str, user: str | None = None) -> str:
+    """PowerShell that registers 'Orch Screen (<queue>)': `orch.py screen --queue Q` at logon of `user`
+    (default: whoever runs the script). Always a logon task: screen capture needs the user's desktop."""
+    return _task_script(f"start the screen helper of queue {queue!r} at logon", screen_task_name(queue),
+                        ["screen", "--queue", queue], "logon", user)
+
+
+def _task_script(title: str, task_name: str, orch_args: list[str], trigger: str, user: str | None = None) -> str:
+    args = subprocess.list2cmdline([ORCH_FILE, "--db", db_path(), *orch_args])
     lines = [
-        f"# Orch: start the engine of queue {queue!r} at {trigger}",
-        f"$taskName = {_ps_quote(startup_task_name(queue))}",
+        f"# Orch: {title}",
+        f"$taskName = {_ps_quote(task_name)}",
         f"$action = New-ScheduledTaskAction -Execute {_ps_quote(engine_executable())} "
         f"-Argument {_ps_quote(args)} -WorkingDirectory {_ps_quote(os.path.dirname(ORCH_FILE))}",
         "$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 "
@@ -1685,14 +2458,31 @@ def build_startup_script(queue: str, trigger: str, user: str | None = None) -> s
 
 
 def cmd_install_startup(args) -> int:
-    script = build_startup_script(args.queue, args.trigger, args.user)
+    if args.web and args.screen:
+        raise OrchError("--web and --screen are separate tasks: install them one at a time")
+    if args.web:
+        if args.user or args.trigger not in (None, "boot"):
+            raise OrchError("--web always runs as SYSTEM at boot: --trigger logon and --user do not apply")
+        script, task_name = build_web_startup_script(args.port), WEB_TASK_NAME
+    elif args.screen:
+        if args.trigger not in (None, "logon"):
+            raise OrchError("--screen always starts at logon: a boot task runs in session 0, which has no desktop")
+        script, task_name = build_screen_startup_script(args.queue, args.user), screen_task_name(args.queue)
+    elif not args.trigger:
+        raise OrchError("--trigger boot|logon is required (or --web for the web page)")
+    else:
+        script, task_name = build_startup_script(args.queue, args.trigger, args.user), startup_task_name(args.queue)
     if not args.apply:
         print("# Review, then run in an elevated PowerShell — or re-run with --apply")
         print(script)
-        if args.trigger == "boot":
+        if args.web:
+            print("# NOTE: needs ORCH_WEB_TEAM and ORCH_WEB_AUD set with setx /M first (docs/MANUAL.md).")
+        elif args.screen:
+            print("# NOTE: needs ffmpeg.exe on that user's PATH or in ORCH_FFMPEG (Orch does not ship it)."
+                  " Refusals go to logs/screen-<queue>.log.")
+        elif args.trigger == "boot":
             print("# NOTE: boot tasks run without a user session: never use them for UI automation queues.")
-        print(f"# Remove later with: Unregister-ScheduledTask -TaskName {_ps_quote(startup_task_name(args.queue))}"
-              " -Confirm:$false")
+        print(f"# Remove later with: Unregister-ScheduledTask -TaskName {_ps_quote(task_name)} -Confirm:$false")
         return 0
     if not IS_WIN:
         raise OrchError("--apply is only supported on Windows")
@@ -1706,7 +2496,7 @@ def cmd_install_startup(args) -> int:
         os.unlink(path)
     if r.returncode != 0:
         raise OrchError("Register-ScheduledTask failed (run from an elevated/Administrator prompt?)")
-    print(f"registered task {startup_task_name(args.queue)!r}")
+    print(f"registered task {task_name!r}")
     return 0
 
 
@@ -1775,6 +2565,8 @@ def _fields_from_args(args) -> dict:
     f = {dst: getattr(args, src) for src, dst in _FIELD_FLAGS.items() if getattr(args, src) is not None}
     if args.disabled:
         f["enabled"] = 0
+    if args.remote_run is not None:
+        f["remote_run"] = args.remote_run
     return f
 
 
@@ -1823,9 +2615,9 @@ def cmd_query(args) -> int:
     if args.json:
         _print_json(jobs)
         return 0
-    _print_table(["NAME", "TYPE", "QUEUE", "PRIO", "ENABLED", "SCHEDULE", "NEXT RUN", "AFTER"],
+    _print_table(["NAME", "TYPE", "QUEUE", "PRIO", "ENABLED", "REMOTE", "SCHEDULE", "NEXT RUN", "AFTER"],
                  [[j["name"], j["job_type"], j["queue"], j["priority"], "yes" if j["enabled"] else "no",
-                   schedule_summary(j), j["next_run_at"],
+                   "yes" if j["remote_run"] else "no", schedule_summary(j), j["next_run_at"],
                    f"{j['after_job']} ({j['after_on']})" if j["after_job"] else ""] for j in jobs])
     return 0
 
@@ -1867,6 +2659,30 @@ def cmd_runs(args) -> int:
     return 0
 
 
+def cmd_web_user(args) -> int:
+    con = connect()
+    if args.action == "list":
+        _print_table(["EMAIL", "ROLE"], [[u["email"], u["role"]] for u in list_web_users(con)])
+    elif args.action == "audit":
+        _print_table(["ID", "TIME", "EMAIL", "ACTION", "TARGET", "RESULT"],
+                     [[a["id"], a["ts"], a["email"], a["action"], a["target"], a["result"]]
+                      for a in list_web_audit(con, args.limit)])
+    elif not args.email:
+        raise OrchError(f"web-user {args.action}: EMAIL is required")
+    elif args.action == "remove":
+        delete_web_user(con, args.email)
+        print(f"removed web user {args.email!r}")
+    else:
+        set_web_user(con, args.email, args.action)
+        print(f"web user {args.email!r} is now {args.action}")
+    return 0
+
+
+def cmd_web(args) -> int:
+    import orch_web  # lazy: the CLI/engine never need http.server
+    return orch_web.serve(args.bind, args.port, no_auth=args.no_auth)
+
+
 def cmd_end(args) -> int:
     print(f"run #{args.run_id}: {cancel_run(connect(), args.run_id)}")
     return 0
@@ -1893,6 +2709,10 @@ def cmd_engine(args) -> int:
     return run_engine(args.queue, args.poll)
 
 
+def cmd_screen(args) -> int:
+    return run_screen_helper(args.queue, args.poll)
+
+
 def cmd_stop_engine(args) -> int:
     con = connect()
     lock = request_engine_stop(con, args.queue)
@@ -1912,7 +2732,10 @@ def cmd_stop_engine(args) -> int:
 
 
 def cmd_prune(args) -> int:
-    print(f"pruned {prune(connect(), args.days)} run(s) older than {args.days} day(s)")
+    con = connect()
+    print(f"pruned {prune(con, args.days)} run(s) older than {args.days} day(s)")
+    keep = audit_days()  # a bad ORCH_AUDIT_DAYS (a web setting) is reported after the runs are pruned
+    print(f"pruned {prune_web_audit(con, keep)} web audit row(s) older than {keep} day(s) (ORCH_AUDIT_DAYS)")
     return 0
 
 
@@ -1958,6 +2781,9 @@ def _add_job_flags(sp, creating: bool) -> None:
     g.add_argument("--after-on", dest="after_on", choices=AFTER_ON)
     g.add_argument("--desc")
     g.add_argument("--disabled", action="store_true")
+    g.add_argument("--remote-run", dest="remote_run", action="store_const", const=1,
+                   help="allow web operators to run this job")
+    g.add_argument("--no-remote-run", dest="remote_run", action="store_const", const=0)
     g = sp.add_argument_group("schedule (repeatable; on change any of these replaces all schedules)")
     g.add_argument("--cron", action="append", metavar="EXPR")
     g.add_argument("--every", action="append", metavar="INTERVAL")
@@ -2029,14 +2855,37 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--poll", type=float, default=1.0, help="idle poll interval seconds")
     sp.set_defaults(func=cmd_engine)
 
+    sp = sub.add_parser("screen", help="screen helper of a queue (signed-in session): records failed runs, live view")
+    sp.add_argument("--queue", default="ui")
+    sp.add_argument("--poll", type=float, default=1.0, help="seconds between checks")
+    sp.set_defaults(func=cmd_screen)
+
     sp = sub.add_parser("stop-engine", help="ask the running engine of a queue to shut down gracefully")
     sp.add_argument("--queue", default="default")
     sp.add_argument("--wait", type=int, default=60, help="seconds to wait for it to stop (0 = don't wait)")
     sp.set_defaults(func=cmd_stop_engine)
 
-    sp = sub.add_parser("install-startup", help="register the engine with Windows Task Scheduler (prints by default)")
+    sp = sub.add_parser("web-user", help="web access: operator/viewer roles and the audit log")
+    sp.add_argument("action", choices=("list", "operator", "viewer", "remove", "audit"))
+    sp.add_argument("email", nargs="?", metavar="EMAIL")
+    sp.add_argument("--limit", type=int, default=100, help="audit: rows to show")
+    sp.set_defaults(func=cmd_web_user)
+
+    sp = sub.add_parser("web", help="web page to watch and control runs (orch_web.py)")
+    sp.add_argument("--port", type=int, default=8765)
+    sp.add_argument("--bind", default="127.0.0.1", help="address to listen on (default 127.0.0.1: this machine only)")
+    sp.add_argument("--no-auth", action="store_true", help="no login: view only, every POST is refused (403)")
+    sp.set_defaults(func=cmd_web)
+
+    sp = sub.add_parser("install-startup",
+                        help="register the engine (or --web: the web page, --screen: the screen helper) with Windows"
+                             " Task Scheduler (prints by default)")
     sp.add_argument("--queue", default="default")
-    sp.add_argument("--trigger", required=True, choices=("boot", "logon"))
+    sp.add_argument("--trigger", choices=("boot", "logon"), help="required for an engine")
+    sp.add_argument("--web", action="store_true", help="register 'Orch Web' (SYSTEM, at boot) instead of an engine")
+    sp.add_argument("--screen", action="store_true",
+                    help="register 'Orch Screen (<queue>)' (at logon of --user or of you) instead of an engine")
+    sp.add_argument("--port", type=int, default=8765, help="--web: port of the web page")
     sp.add_argument("--user", help="boot: run as this account (asks password); logon: whose logon")
     sp.add_argument("--apply", action="store_true", help="actually register (needs Administrator)")
     sp.set_defaults(func=cmd_install_startup)

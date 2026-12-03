@@ -230,6 +230,16 @@ class TestGui(DBTestCase):
         self.assertEqual((j["enabled"], j["description"]), (1, None))
         self.assertGreater(j["schedules"][0]["next_run_at"], orch.now_str())  # no missed fire on re-enable
 
+    def test_edit_dialog_remote_run(self):
+        orch.create_job(self.con, "a", "command", CMD)
+        self.app.refresh()
+        self.select_job("a")
+        d = self.app.edit_job()
+        self.assertFalse(d.remote_var.get())
+        d.remote_var.set(True)
+        self.assertTrue(d.save())
+        self.assertEqual(orch.get_job(self.con, "a")["remote_run"], 1)
+
     def test_database_errors_are_shown(self):
         def busy(*a):
             raise orch.sqlite3.OperationalError("database is locked")

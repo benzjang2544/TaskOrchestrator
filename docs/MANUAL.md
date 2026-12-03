@@ -26,6 +26,16 @@
 
 ## 1. ติดตั้ง
 
+> **ก่อนติดตั้ง: ตรวจโปรแกรมป้องกันไวรัส/ความปลอดภัย**
+> โปรแกรมที่ sandbox โปรแกรมที่ไม่รู้จัก (เช่น Comodo Auto-Containment) จะทำให้ Orch ทำงานผิดแบบเงียบ ๆ:
+> engine กับ GUI เห็นข้อมูลใน `orch.db` ไม่ตรงกัน, ยกเลิกงานหรือ timeout แล้ว `taskkill` ค้าง, Python ใช้ network ไม่ได้
+> (`WSAStartup failed: error code 10107`) และ PowerShell ค้าง
+> 1. ใน cmd แบบ Administrator สั่ง `fltmc` แล้วดูว่ามี filter ของ security software ตัวไหนบ้าง (เช่น `cesguard` = Comodo, `FortiShield` = FortiClient)
+> 2. ถ้ามี ให้ IT ตั้ง exclusion ใน policy ให้ `python.exe` และ `pythonw.exe` ที่ Orch ใช้ (Comodo: เอา `python.exe` ออกจาก
+>    Embedded Code Detection และเพิ่มกฎ Auto-Containment แบบ **Ignore** ไว้บนสุด แล้วสั่ง Reset Containment)
+>    เครื่องที่ policy มาจาก Endpoint Manager แก้ในเครื่องเองไม่ได้ผล
+> 3. ถ้าโฟลเดอร์ `C:\VTRoot` มีไฟล์ `orch.db*` แปลว่ามีโปรแกรม Orch ถูก sandbox อยู่
+
 ### 1.1 ติดตั้งด้วย setup.bat (แนะนำ)
 
 1. แตกไฟล์ zip ของ Orch ไว้ที่ไหนก็ได้ (เช่น Downloads)
@@ -46,10 +56,11 @@
 | ติดตั้งที่อื่น | `setup.bat -InstallDir D:\Orch` |
 | เพิ่มคิวสำหรับงาน UI automation | login ด้วย user ของ robot แล้วดับเบิลคลิก `setup-ui.bat` (เท่ากับ `setup.bat -Queue ui -Trigger logon`) ตอน UAC กรอกบัญชี admin คนไหนก็ได้ task จะผูกกับ **user ที่ login อยู่** (ระบุเองได้ด้วย `-User DOMAIN\rpa`) user นั้นไม่ต้องเป็น admin และได้สิทธิ์เขียน `C:\Orch` อัตโนมัติ **จึงมีสิทธิ์เท่า admin ของเครื่อง** (เหมือน `-AllowUser`) |
 | ให้ผู้ใช้อื่นใช้ GUI/CLI ได้ | `setup.bat -AllowUser DOMAIN\user` (หลายคนคั่นด้วย `,`) **account นั้นจะมีสิทธิ์เท่า admin ของเครื่อง** เพราะสร้างงานที่รันในนาม SYSTEM ได้ ผู้ใช้ที่ไม่ได้รับสิทธิ์จะเปิด GUI ไม่ได้ |
-| อัปเดตเป็นเวอร์ชันใหม่ | แตก zip ใหม่แล้วรัน `setup.bat` ทับ ระบบจะหยุด engine แบบปลอดภัยก่อน และไม่แตะ `orch.db` |
+| อัปเดตเป็นเวอร์ชันใหม่ | แตก zip ใหม่แล้วรัน `setup.bat` ทับ ระบบจะหยุด engine แบบปลอดภัยก่อน และไม่ลบข้อมูลใน `orch.db` (เพิ่มตารางใหม่ให้เองถ้ามี) ต้องใส่ `-AllowUser` ชุดเดิมซ้ำทุกครั้ง และรัน `setup-ui.bat` ของคิว `ui` ด้วย ขั้นตอนเต็มอยู่ที่ [§1.3](#13-ติดตั้งบนเครื่องจริงทีละขั้น-รวมเครื่องที่ใช้-phase-1-อยู่แล้ว) |
 | เครื่องไม่มีอินเทอร์เน็ต | วาง `python-3.12.x-amd64.exe` และ `pyodbc-*-cp312-*-win_amd64.whl` ไว้ข้าง `setup.bat` ก่อนรัน |
 | ถอนการติดตั้ง | ดับเบิลคลิก `C:\Orch\uninstall.bat` (ลบ task **ของทุกคิว**, ไอคอน และ PATH แต่เก็บ `C:\Orch` และ `orch.db` ไว้) ตอนจบจะแสดงคำสั่ง `setup.bat` ของแต่ละคิวไว้ใช้ติดตั้งกลับ เพราะ setup ติดตั้งครั้งละหนึ่งคิว |
 | สร้าง zip ไปติดตั้งเครื่องอื่น | รัน `package.bat` บนเครื่องที่มี git จะได้ `dist\Orch-<วันที่>.zip` |
+| เปิดหน้าเว็บให้ดูและสั่งงานจากนอกเครื่อง | ตั้ง Cloudflare และ `setx /M ORCH_WEB_TEAM/ORCH_WEB_AUD` ก่อน แล้ว `setup.bat -Web` ดู [§9.3](#93-หน้าเว็บจากนอกเครื่อง-cloudflare-tunnel--access) และลำดับทั้งหมดใน [§1.3](#13-ติดตั้งบนเครื่องจริงทีละขั้น-รวมเครื่องที่ใช้-phase-1-อยู่แล้ว) ส่วน ค |
 
 **หลังติดตั้งครั้งแรก:** setup ไม่ได้สร้างงาน backup ฐานข้อมูลให้ ต้องสร้างเองครั้งเดียวตาม [§10.6](#106-backup-และ-restore-ฐานข้อมูล)
 (ติดตั้งทับภายหลัง งานนี้ก็ยังอยู่ เพราะ setup ไม่แตะ `orch.db`)
@@ -70,6 +81,128 @@ log ของการติดตั้งอยู่ที่ `C:\Orch\logs\s
    ถ้าขึ้น `initialized C:\Orch\orch.db` แปลว่าพร้อมใช้
 4. (ถ้าจะใช้งาน SQL กับ SQL Server) ใน Command Prompt แบบ Administrator สั่ง `python -m pip install pyodbc` (ห้ามใช้ `--user`)
    และติดตั้ง *ODBC Driver for SQL Server*
+
+### 1.3 ติดตั้งบนเครื่องจริงทีละขั้น (รวมเครื่องที่ใช้ Phase 1 อยู่แล้ว)
+
+ใช้หัวข้อนี้ตอนติดตั้ง Orch พร้อมหน้าเว็บและตัวจับภาพบนเครื่องที่ใช้งานจริง ทำตามลำดับ และจดผลแต่ละขั้นใน `docs/runbook.md`
+ถ้าเครื่องยังไม่เคยมี Orch ให้ข้ามขั้นที่เขียนว่า **(เครื่อง Phase 1)**
+
+> **ยังไม่ได้ลองบนเครื่องจริง:** การอัปเดตจาก Phase 1 และการต่อ Cloudflare จริงเป็นส่วนหนึ่งของ UAT ถ้าขั้นไหนไม่เป็นตามที่เขียน ให้หยุดและจดสิ่งที่เห็นไว้
+
+**สิ่งที่ต้องมีก่อนเริ่ม**
+- zip ของ Orch เวอร์ชันใหม่ (สร้างด้วย `package.bat` จาก branch ที่จะติดตั้ง)
+- บัญชี Administrator ของเครื่อง และรหัสผ่านของ user ของ robot (ถ้ามีคิว `ui`)
+- สำหรับหน้าเว็บ: บัญชี Cloudflare และ domain ที่ใช้ DNS ของ Cloudflare
+- ช่วงเวลาที่ไม่มีงานสำคัญรัน เพราะ setup หยุด engine ระหว่างอัปเดต (ปกติไม่เกิน 2–3 นาทีต่อคิว)
+
+#### ส่วน ก: เตรียมเครื่อง
+
+1. ตรวจโปรแกรมป้องกันไวรัสตามกล่องคำเตือนต้นหัวข้อ 1 (`fltmc`) ถ้ามี sandbox ให้ IT ตั้ง exclusion ก่อน
+2. **(เครื่อง Phase 1) จดสภาพเดิม** ใน PowerShell แบบ Administrator:
+   ```powershell
+   Get-ScheduledTask 'Orch*' | Select-Object TaskName, State, @{n='User'; e={$_.Principal.UserId}}
+   icacls C:\Orch
+   ```
+   - รายชื่อ task บอกว่าเครื่องนี้มีคิวอะไรบ้าง และคิวไหนเป็นแบบ logon ของ user ไหน
+   - บัญชีใน `icacls` ที่มี `(M)` และไม่ใช่ user ของคิว logon คือคนที่เคยได้ `-AllowUser` **setup ไม่จำค่านี้**
+     ต้องใส่ `-AllowUser` ซ้ำตอนอัปเดต ไม่อย่างนั้นคนเหล่านั้นจะเปิด GUI ไม่ได้
+3. **(เครื่อง Phase 1) ดูว่าไม่มีงานรันอยู่:** `orch runs --status Running` ถ้ามี ให้รอจนจบ
+   (ถ้าไม่รอ งานที่รันอยู่จะกลับเป็น Pending แล้วรันใหม่หลังอัปเดต)
+4. **(เครื่อง Phase 1) backup ฐานข้อมูล** ด้วยสคริปต์จาก zip ใหม่ ตาม [§10.6.6](#1066-backup-ก่อนอัปเดตหรือย้ายเครื่อง):
+   ```cmd
+   python <โฟลเดอร์ที่แตก zip>\Orch\tools\backup_db.py --db C:\Orch\orch.db --dest %USERPROFILE%\Desktop\orch-backup
+   ```
+   แล้วตรวจว่ามีไฟล์ใหม่ในโฟลเดอร์นั้น
+5. **(เครื่อง Phase 1)** ปิดหน้าต่าง GUI ของ Orch ให้หมด (ของทุก user ที่ login อยู่)
+
+#### ส่วน ข: ติดตั้งหรืออัปเดตตัวหลัก (ยังไม่เปิดหน้าเว็บ)
+
+6. แตก zip ใหม่ ดับเบิลคลิก `setup.bat` แล้วกด Yes ที่ UAC
+   ถ้าเครื่องมีคนที่เคยได้ `-AllowUser` (ขั้น 2) ให้รันจาก cmd แบบ Administrator แทน: `setup.bat -AllowUser DOMAIN\user1,DOMAIN\user2`
+   ถ้าเคยติดตั้งไว้ที่อื่นที่ไม่ใช่ `C:\Orch` ให้ใส่ `-InstallDir` เดิมด้วย
+7. ตรวจหน้าสรุปตอนจบ: ต้องขึ้น `ติดตั้งเสร็จแล้ว` และ `engine : ทำงานอยู่`
+   ถ้าไม่สำเร็จ setup จะเปิด engine เดิมกลับให้เอง ดูสาเหตุใน `C:\Orch\logs\setup-<เวลา>.log`
+   **(เครื่อง Phase 1)** setup อัปเดตฐานข้อมูลเป็นรุ่นใหม่ให้เอง (เพิ่มตารางและคอลัมน์อย่างเดียว ไม่ลบข้อมูล)
+   แต่หยุดและเปิดใหม่เฉพาะ engine ของคิว `default` ส่วน engine ของคิวอื่นยังรันโปรแกรมเดิมจนกว่าจะทำขั้น 8
+8. **คิว `ui` และคิวอื่น:** ทำทุกคิวที่จดไว้ในขั้น 2
+   - คิว `ui`: sign out แล้ว login ด้วย user ของ robot
+     - ถ้าใช้วิดีโอและหน้าจอสด: ติดตั้ง ffmpeg (`winget install Gyan.FFmpeg`) แล้วรัน **`setup-ui.bat -Screen`** จาก cmd
+       ตอนจบต้องขึ้น `ตัวจับภาพ : ทำงานอยู่` แล้วจดบรรทัดแรกของ `ffmpeg -version` ใน runbook หัวข้อ 2 (รายละเอียดใน [§9.4](#94-วิดีโอของงานที่ล้มเหลวและหน้าจอสด-คิว-ui))
+     - ถ้าไม่ใช้: ดับเบิลคลิก `setup-ui.bat` เหมือน Phase 1
+   - คิว logon อื่น: `setup.bat -Queue <คิว> -Trigger logon` ขณะ login ด้วย user ของคิวนั้น
+   - คิว boot อื่นที่ไม่ใช่ `default`: `setup.bat -Queue <คิว>`
+   - ใส่ `-AllowUser` ชุดเดิมทุกครั้ง เพราะ setup ตั้งสิทธิ์ของโฟลเดอร์ใหม่ทุกครั้งที่รัน
+9. **ตรวจว่างานเดิมยังทำงานเหมือนเดิม** ก่อนไปต่อ:
+   - `Get-ScheduledTask 'Orch*'` ใน PowerShell แบบ Administrator (หน้าต่างธรรมดาไม่เห็น task ของ SYSTEM เช่น `Orch Engine (default)`) ต้องมี task ครบเท่ากับที่จดไว้ในขั้น 2 (บวก `Orch Screen (ui)` ถ้าใส่ `-Screen`) และทุกตัวเป็น `Ready` หรือ `Running`
+   - เปิด GUI แถบบนต้องเห็นทุกคิวเป็น `● running`
+   - `orch run <job ทดสอบ>` แล้ว `orch runs --limit 5` ต้องเห็น `Succeeded`
+   - **(เครื่อง Phase 1)** `orch query` ต้องเห็น Job ครบ และเวลารันถัดไปไม่เปลี่ยน
+   - คนที่เคยได้ `-AllowUser` เปิด GUI ได้
+10. ถ้ายังไม่มีงาน backup ทุกคืน ให้สร้างตาม [§10.6.2](#1062-ตั้งให้-backup-ทุกคืน-ทำครั้งเดียวหลังติดตั้ง)
+
+หลังขั้น 10 ตัวหลักใช้งานได้เหมือน Phase 1 ทุกอย่าง และหน้าเว็บยังปิดอยู่ จะใช้งานแบบนี้ไปสักระยะก่อนทำส่วน ค ก็ได้
+
+#### ส่วน ค: ต่อหน้าเว็บกับ Cloudflare
+
+หน้าเว็บรับเฉพาะ `127.0.0.1` บนเครื่อง Orch คนนอกเข้าได้ทางเดียวคือผ่าน Cloudflare Tunnel และต้องล็อกอินผ่าน Cloudflare Access ก่อนทุกครั้ง
+ไม่ต้องเปิด port ขาเข้าบน firewall แต่เครื่องต้องออกอินเทอร์เน็ตไป Cloudflare ได้
+
+```text
+มือถือ / เบราว์เซอร์ --https--> Cloudflare Access (ล็อกอิน) --> Cloudflare Tunnel --> cloudflared บนเครื่อง Orch --> 127.0.0.1:8765 (task Orch Web)
+```
+
+11. ทำ [§9.3](#93-หน้าเว็บจากนอกเครื่อง-cloudflare-tunnel--access) ขั้น 1–6 ใน Cloudflare: สร้าง Tunnel, ติดตั้ง `cloudflared` บนเครื่อง Orch,
+    ตั้ง public hostname ไปที่ `127.0.0.1:8765`, เลือกวิธีล็อกอิน, สร้าง Access application พร้อม policy ที่ระบุอีเมล
+    แล้วคัดลอก Team domain และ AUD tag มา
+    **ห้ามข้ามการสร้าง Access application** ถ้าไม่มี Access ใครก็เข้าหน้าล็อกอินถึงเครื่องได้ (Orch ยังตอบ 401 แต่ชั้นป้องกันแรกหายไป)
+12. ตั้งค่าบนเครื่อง Orch (cmd แบบ Administrator):
+    ```cmd
+    setx /M ORCH_WEB_TEAM myteam.cloudflareaccess.com
+    setx /M ORCH_WEB_AUD <AUD tag>
+    orch web-user operator you@example.com
+    ```
+    ใส่ `web-user operator` ให้ทุกคนที่ต้องสั่งรันหรือยกเลิกงาน คนอื่นที่ผ่าน Access จะเป็น viewer (ดูอย่างเดียว)
+13. เลือก Job ที่ให้สั่งจากเว็บได้: ใน GUI ติ๊ก **Remote run** หรือสั่ง `orch change <job> --remote-run`
+    **(เครื่อง Phase 1)** หลังอัปเดต Job เดิมทุกตัวยังไม่ได้ติ๊ก Remote run จึงสั่งรันจากเว็บไม่ได้จนกว่าจะติ๊ก (แต่ยกเลิกจากเว็บได้)
+14. เปิดหน้าเว็บ: เปิดหน้าต่าง cmd แบบ Administrator **ใหม่** (หน้าต่างเดิมยังไม่เห็นค่าจาก `setx`) แล้วรัน `setup.bat -Web` จากโฟลเดอร์ zip เดิม
+    ใส่ `-AllowUser` ชุดเดิมด้วยถ้ามี setup จะหยุดและเปิด engine คิว `default` ใหม่อีกครั้ง
+    ตอนจบต้องขึ้น `หน้าเว็บ : ทำงานอยู่ที่ http://127.0.0.1:8765/`
+15. ทดสอบตาม §9.3 ขั้น 10 ให้ครบทุกข้อ: Incognito ต้องเจอหน้าล็อกอินของ Cloudflare ก่อน, อีเมลนอก policy เข้าไม่ได้,
+    operator สั่งรันได้และมีแถวใน `orch web-user audit`, viewer กดปุ่มไม่ได้ จากนั้นลองจากมือถือทั้ง iPhone และ Android
+16. ถ้าติดตั้งตัวจับภาพไว้ (ขั้น 8) ไล่ checklist "Phase 2B" ใน `README.md` (หน้าจอสดและวิดีโอจากมือถือ)
+17. จดผลใน `docs/runbook.md` หัวข้อ 10 แล้วส่งให้เจ้าของระบบอนุมัติ (GATE B)
+
+#### อัปเดตทุกคิวในรอบเดียวด้วย update.bat
+
+เครื่องที่มี Orch อยู่แล้วใช้ `update.bat` แทนขั้น 2–9 ได้ในครั้งเดียว แตก zip ใหม่ แล้วรันจาก cmd แบบ Administrator ในโฟลเดอร์นั้น
+(หรือดับเบิลคลิกแล้วกด Yes ที่ UAC) ทำขณะ login ด้วย user ของ robot อยู่ engine คิว `ui` จะเริ่มทันที
+
+```cmd
+update.bat                      :: ถามยืนยันก่อนเริ่ม
+update.bat -TestJob backup-db   :: ตอนจบสั่งรัน Job นี้หนึ่งครั้งและรอผล
+update.bat -NoWait -Yes         :: ไม่รองานที่รันอยู่ ไม่ถาม (งานที่รันอยู่จะกลับเป็น Pending แล้วรันใหม่)
+```
+
+สิ่งที่สคริปต์ทำตามลำดับ (บันทึกใน `C:\Orch\logs\update-<เวลา>.log`):
+1. อ่านจาก task `Orch Engine (...)` ว่ามีคิวอะไร ติดตั้งที่ไหน คิวไหนเป็น logon ของ user ไหน และจดบัญชีที่เขียนโฟลเดอร์ได้ (คนที่เคยได้ `-AllowUser`) เพื่อใส่ซ้ำให้เอง
+2. รอจนไม่มีงานรันอยู่ (ตรวจทุก 15 วินาที)
+3. backup `orch.db` ไปที่ `C:\Orch\backup\pre-update-<เวลา>\` ถ้า backup ไม่สำเร็จจะหยุดโดยยังไม่เปลี่ยนอะไร
+4. ถ้ามี GUI เปิดอยู่ บอกว่าเป็นของใคร แล้วถามก่อนไปต่อ
+5. รัน `setup.ps1` ทีละคิว: คิว boot ก่อน (`default` ก่อนเสมอ) แล้วจึงคิว logon หน้าเว็บและตัวจับภาพที่ติดตั้งไว้ถูกหยุดและเปิดใหม่ด้วย
+6. ตรวจว่า task ครบเท่าเดิมและเป็น `Ready` หรือ `Running` ทุกตัว Job ครบ และเวลารันถัดไปไม่เปลี่ยน
+
+สคริปต์ไม่เพิ่มคิว หน้าเว็บ หรือตัวจับภาพที่ยังไม่เคยติดตั้ง ยกเว้นใส่ `-Web` ซึ่งต้องทำส่วน ค ขั้น 11–12 ก่อน
+ถ้าจะเพิ่มตัวจับภาพเป็นครั้งแรก ให้ใช้ `setup-ui.bat -Screen` ตามขั้น 8
+exit code: 0 = เสร็จและตรวจผ่าน, 2 = อัปเดตแล้วแต่มีบรรทัด `!!` ให้ดู, 1 = ไม่สำเร็จ
+ถ้าล้มกลางทาง คิวที่ยังไม่ได้อัปเดตจะทำงานด้วยโปรแกรมเดิมต่อไป แก้สาเหตุแล้วรัน `update.bat` ซ้ำได้
+
+#### ถ้ามีปัญหาหลังอัปเดต (ย้อนกลับ)
+
+| อาการ | ทำอย่างไร |
+|---|---|
+| หน้าเว็บมีปัญหา แต่งานปกติ | `Disable-ScheduledTask 'Orch Web'; Stop-ScheduledTask 'Orch Web'` (PowerShell แบบ Administrator) งานทั้งหมดทำงานต่อตามปกติ ถ้าสงสัยเรื่องความปลอดภัยให้ปิด Tunnel ใน Cloudflare ด้วย |
+| ตัวจับภาพมีปัญหา | `Disable-ScheduledTask 'Orch Screen (ui)'; Stop-ScheduledTask 'Orch Screen (ui)'` engine คิว `ui` ทำงานต่อ |
+| ตัวหลักมีปัญหา ต้องกลับไปใช้ Phase 1 | 1) `Unregister-ScheduledTask 'Orch Web' -Confirm:$false` และ `Unregister-ScheduledTask 'Orch Screen (ui)' -Confirm:$false` เพราะโปรแกรม Phase 1 ไม่มีคำสั่ง `web` และ `screen` 2) แตก zip ของ Phase 1 แล้วรัน `setup.bat` และ `setup-ui.bat` ของ zip นั้น (ใส่ `-AllowUser` ชุดเดิม) ข้อมูลใน `orch.db` ใช้ต่อได้ เพราะ Phase 1 ไม่ได้ใช้ตารางที่เพิ่มมา 3) ถ้าข้อมูลเสีย ให้ restore จาก backup ขั้น 4 ตาม [§10.6.5](#1065-restore-กู้ฐานข้อมูลจาก-backup) (ประวัติ run หลังเวลา backup จะหาย) |
 
 ## 2. เริ่มใช้งานใน 5 นาที
 
@@ -293,6 +426,7 @@ startup
 | `--after-on` | After on | `success` | `success` = เมื่องานก่อนหน้าสำเร็จ, `failure` = เมื่อล้มเหลวจนหมดสิทธิ์ retry, `always` = ทั้งสองกรณี |
 | `--desc` | Description | — | คำอธิบาย |
 | `--disabled` | Enabled (ติ๊กออก) | เปิด | ปิดงานไว้ schedule จะไม่ทำงาน แต่ยังสั่ง Run now ได้ |
+| `--remote-run` / `--no-remote-run` | Remote run | ปิด | อนุญาตให้ operator สั่งรันงานนี้จากเว็บ (Phase 2) ต้องเปิดจากเครื่องนี้เท่านั้น งานที่ปิดอยู่ (`--disabled`) สั่งจากเว็บไม่ได้ |
 
 **dedup (การรันซ้ำซ้อน)**
 
@@ -338,6 +472,26 @@ python orch.py logs 123 --follow              :: ดู log ต่อเนื�
 - **แถบบน**: สถานะ engine ของแต่ละคิว (● running / ○ stopped, `(stopping)` ระหว่างที่กำลังหยุด) และบอกถ้าคิวถูก pause
 - **แท็บ Queue / Runs**: 200 run ล่าสุด กรองด้วยช่อง Status และ Queue ได้ ดับเบิลคลิก (หรือกด Open log) เพื่อดู log
 - **แท็บ Log**: ถ้างานยังรันอยู่ log ใหม่จะต่อท้ายเองทุก 2 วินาที บรรทัด WARN เป็นสีส้ม
+
+### เว็บ (Phase 2 ยังไม่ผ่าน UAT)
+`python orch.py web --no-auth` แล้วเปิด `http://127.0.0.1:8765/` บนเครื่องเดียวกัน (โหมดนี้ดูได้อย่างเดียว)
+ถ้าไม่ใส่ `--no-auth` เว็บต้องได้รับการล็อกอินผ่าน Cloudflare Access (ตั้ง `ORCH_WEB_TEAM` และ `ORCH_WEB_AUD`) แล้วคนที่เป็น operator
+(`orch.py web-user operator EMAIL`) จะสั่งรัน Job ที่เปิด Remote run และยกเลิกงานได้ ขั้นตอนตั้ง Cloudflare ทีละขั้นอยู่ที่ [§9.3](#93-หน้าเว็บจากนอกเครื่อง-cloudflare-tunnel--access)
+
+หน้าเว็บมี 3 เมนู (บนคอมอยู่ด้านซ้าย บนมือถืออยู่ด้านล่าง):
+
+| เมนู | ใช้ทำอะไร |
+|---|---|
+| **ภาพรวม** | ตัวเลขของวันนี้ (ล้มเหลว / กำลังรัน / รอคิว / สำเร็จ) กดตัวเลขเพื่อดูรายการ, สถานะ engine และตัวจับภาพของแต่ละคิว, งานที่ล้มเหลวล่าสุด |
+| **งาน** | งานที่กำลังรัน รอคิว และ 50 run ล่าสุด กรองตามสถานะหรือคิว และค้นหาชื่องานหรือเลข run ได้ |
+| **สั่งรัน** | Job ที่เปิด Remote run แยกกลุ่มตามคิว พร้อมผลครั้งล่าสุด กด **รัน** แล้วยืนยันอีกครั้ง ถ้า engine ของคิวหยุดอยู่จะมีคำเตือน |
+
+กดงานไหนก็ได้เพื่อเปิด**แผงรายละเอียด** ที่มีเวลา, error, ปุ่ม **ยกเลิกงาน** และแท็บ **Log** (ต่อท้ายเองระหว่างที่งานรัน)
+viewer และหน้าเว็บแบบ `--no-auth` เห็นเฉพาะบรรทัดของ Orch ใน Log (เริ่ม จบ สาเหตุ) แต่ไม่เห็น output ของงาน เพราะอาจมีข้อมูลลูกค้า ส่วน operator เห็นครบ
+ทุกคำสั่งและการดูหน้าจอหรือวิดีโอจากเว็บถูกบันทึกใน `orch.py web-user audit` และเก็บไว้ 1 ปี (เปลี่ยนได้ด้วย `setx /M ORCH_AUDIT_DAYS <วัน>` แล้วรีสตาร์ท `Orch Web`)
+operator ที่ติดตั้งตัวจับภาพไว้ตาม [§9.4](#94-วิดีโอของงานที่ล้มเหลวและหน้าจอสด-คิว-ui) จะเห็นแท็บ **หน้าจอสด** (เมื่องานกำลังรัน) และ **วิดีโอ** (งานที่ล้มเหลว) ด้วย
+หน้าเว็บอัปเดตเองทุก 3 วินาทีตอนที่เปิดแท็บอยู่ ป้ายมุมขวาบนบอกว่าข้อมูลอัปเดตเมื่อไร ถ้าเกิน 10 วินาทีจะเป็นสีส้ม "ข้อมูลเก่า"
+เวลาทั้งหมดเป็นเวลาของเครื่อง Orch และใช้ปุ่มย้อนกลับของเบราว์เซอร์กลับไปเมนูก่อนหน้าได้
 
 **ระดับของบรรทัด log:** `OUT` = output ของงาน, `INFO` = เหตุการณ์ปกติ (เริ่ม/จบ), `WARN` = เหตุการณ์ที่ควรดู (timeout, kill, retry, output ยาวเกินแล้วถูกตัด)
 แต่ละรอบเก็บ output ได้สูงสุด 5,000 บรรทัด และ 2,000 ตัวอักษรต่อบรรทัด
@@ -428,6 +582,110 @@ python orch.py engine --queue default       :: หรือ orch_engine.bat defa
 - **ยกเลิกการติดตั้ง:** `Unregister-ScheduledTask -TaskName 'Orch Engine (default)' -Confirm:$false` (PowerShell แบบ Administrator)
 - ถ้าย้ายโฟลเดอร์ Orch หรือเปลี่ยนตำแหน่ง DB ต้องสั่ง `install-startup ... --apply` ใหม่ เพราะ task จำ path เดิมไว้
 
+### 9.3 หน้าเว็บจากนอกเครื่อง (Cloudflare Tunnel + Access)
+
+> **Phase 2 ยังไม่ผ่าน UAT:** ขั้นตอนนี้ยังไม่ได้ลองครบกับบัญชี Cloudflare จริง ชื่อเมนูเขียนตามหน้า dashboard ที่เห็นเมื่อ 2026-11-29
+> (Zero Trust รวมอยู่ในเมนูซ้ายของ `dash.cloudflare.com` แล้ว) ถ้าหาเมนูไม่เจอ ให้ใช้ช่อง **Quick search** มุมซ้ายบนพิมพ์ชื่อเมนู
+
+หน้าเว็บของ Orch (`orch.py web`) รับเฉพาะ `127.0.0.1` เครื่องไม่ต้องเปิด port ขาเข้า คนนอกเข้าได้ทางเดียวคือผ่าน Cloudflare Tunnel
+และต้องล็อกอินผ่าน Cloudflare Access ก่อนทุกครั้ง Orch ตรวจ token ของ Access เองอีกชั้น
+ใครเข้าเว็บได้กำหนดใน Access policy ส่วนใครสั่งรันหรือยกเลิกได้กำหนดใน Orch (`web-user operator`) คนอื่นที่ผ่าน Access เป็น viewer (ดูอย่างเดียว)
+
+**สิ่งที่ต้องมี:** บัญชี Cloudflare (Zero Trust แบบฟรีใช้ได้ไม่เกิน 50 คน), domain ที่ใช้ DNS ของ Cloudflare และสิทธิ์ Administrator บนเครื่อง Orch
+
+0. **เตรียมบัญชี (ครั้งแรกครั้งเดียว):**
+   - **Domain:** เมนู **Domains** ต้องมี domain ที่จะใช้ (สถานะ Active) ถ้ายังไม่มี ให้ **Add domain** แล้วเปลี่ยน nameserver ของ domain ตามที่ Cloudflare บอก
+     บัญชีที่ไม่มี domain ใช้ Tunnel แบบมีชื่อ (ขั้น 3) ไม่ได้
+   - **Zero Trust:** เมนู **Zero Trust → Overview** ถ้าขึ้นหน้า **Welcome to Cloudflare Zero Trust** แปลว่ายังไม่ได้ตั้ง ให้กด **Get started**
+     ตั้งชื่อทีม (จะได้ Team domain `<ชื่อทีม>.cloudflareaccess.com`) แล้วเลือกแผน **Free** (หน้านี้อาจขอข้อมูลบัตร ผู้มีสิทธิ์จ่ายเงินขององค์กรต้องเป็นคนกรอก)
+   - ถ้าเครื่องมี `cloudflared` ของงานอื่นอยู่แล้ว ให้ดูว่า Tunnel นั้นอยู่ในบัญชีไหน (เมนู **Networking → Tunnels** ของบัญชีนั้นจะเห็นชื่อเครื่องในส่วน connector)
+     ถ้าอยู่ในบัญชีนี้ ข้ามขั้น 1–2 แล้วเพิ่ม hostname ในขั้น 3 ให้ Tunnel เดิมได้เลย ไม่ต้อง restart `cloudflared` และไม่กระทบ hostname อื่น
+1. **สร้าง Tunnel:** เมนู **Networking → Tunnels → Create Tunnel** เลือก **Cloudflared** ตั้งชื่อ (เช่น `orch-<ชื่อเครื่อง>`)
+   แล้วเลือก Windows หน้าเว็บจะให้คำสั่ง `cloudflared.exe service install <token>`
+2. **ติดตั้ง `cloudflared` บนเครื่อง Orch:** ดาวน์โหลด `cloudflared-windows-amd64.msi` จากหน้าดาวน์โหลดของ Cloudflare แล้วติดตั้ง
+   จากนั้นรันคำสั่งจากขั้น 1 ใน cmd แบบ Administrator **token นี้เป็นความลับ** ห้ามเก็บไว้ในไฟล์ของ Orch, repo หรือ chat
+   (Orch ไม่ได้ติดตั้งหรือดูแล `cloudflared` ให้ มันเป็น Windows service ของตัวเอง)
+3. **Public hostname ของ Tunnel:** ในหน้าของ Tunnel แท็บ **Public Hostname** (บางรุ่นชื่อ **Published application routes**) ตั้ง subdomain เช่น `orch.example.com`
+   ให้ **Service = HTTP** และ **URL = `127.0.0.1:8765`** (ทำขั้น 5 ให้เสร็จก่อนหรือทันทีหลังขั้นนี้ เพื่อไม่ให้ hostname เปิดโดยไม่มีหน้าล็อกอิน)
+4. **วิธีล็อกอิน:** เมนู **Zero Trust → Integrations → Identity providers** (รุ่นเก่า: **Settings → Authentication → Login methods**)
+   เพิ่ม **Google**, **Microsoft Entra ID** และ/หรือ **One-time PIN**
+   (One-time PIN ส่งรหัสทางอีเมล ใช้ได้กับทุกอีเมลรวมถึง Hotmail/Outlook ส่วนตัว)
+5. **Access application:** เมนู **Zero Trust → Access controls → Applications → Add an application → Self-hosted** ใส่ domain เดียวกับขั้น 3
+   เลือกวิธีล็อกอินจากขั้น 4 แล้วสร้าง policy แบบ **Allow** ที่ระบุอีเมลของคนที่ให้เข้า (หรือ domain อีเมลของบริษัท)
+6. **คัดลอกค่า 2 ค่า** (ไม่ใช่ความลับ):
+   - **Team domain** เช่น `myteam.cloudflareaccess.com` (ดูที่ **Zero Trust → Settings** หรือจาก URL ของหน้าล็อกอินในขั้น 10)
+   - **Application Audience (AUD) Tag** ของ application ในขั้น 5 (หน้า Overview ของ application)
+7. **ตั้งค่าบนเครื่อง Orch** (cmd แบบ Administrator; ต้องเป็น `/M` เพราะหน้าเว็บรันในนาม SYSTEM):
+   ```cmd
+   setx /M ORCH_WEB_TEAM myteam.cloudflareaccess.com
+   setx /M ORCH_WEB_AUD <AUD tag>
+   cd /d C:\Orch
+   python orch.py web-user operator you@example.com
+   ```
+8. **เปิดงานให้สั่งจากเว็บได้:** ใน GUI ติ๊ก **Remote run** ของ Job ที่ต้องการ หรือ `python orch.py change <job> --remote-run`
+   (Job ที่ไม่ได้ติ๊กไว้สั่งรันจากเว็บไม่ได้ แต่ยกเลิกได้)
+9. **ติดตั้งหน้าเว็บ:** แตก zip ของ Orch แล้วรัน `setup.bat -Web` (port อื่นใช้ `-WebPort 8800` และต้องแก้ URL ในขั้น 3 ให้ตรง)
+   setup จะลงทะเบียน task **Orch Web** (SYSTEM ตอนบูต + เปิดซ้ำทุก 5 นาทีถ้าตาย) แล้วตรวจว่าหน้าเว็บตอบ 401 (= ไม่มี token ถูกปฏิเสธ ซึ่งถูกต้อง)
+10. **ทดสอบ (ต้องทำทุกครั้งหลังตั้งค่า):**
+    - เปิด `https://orch.example.com` ใน **หน้าต่าง Incognito** ต้องเจอหน้าล็อกอินของ Cloudflare ก่อน ถ้าเห็นหน้า Orch ทันทีแปลว่าขั้น 5 ผิด ให้ปิด Tunnel ก่อนแก้
+    - ล็อกอินด้วยอีเมลที่ไม่อยู่ใน policy ต้องเข้าไม่ได้
+    - ล็อกอินด้วยอีเมลของ operator ต้องเห็นชื่อของตัวเองมุมบน และกด **รันเดี๋ยวนี้** ได้ จากนั้น `python orch.py web-user audit` ต้องมีบรรทัดของคำสั่งนั้น
+    - ล็อกอินด้วยอีเมลที่ผ่าน Access แต่ไม่ได้เป็น operator ต้องกดปุ่มไม่ได้ และไม่เห็นแท็บหน้าจอสดกับวิดีโอ
+    - **ยิง request ตรงในนาม viewer:** ล็อกอินเป็น viewer แล้วเปิด Console ของเบราว์เซอร์ (F12) พิมพ์
+      `fetch('/api/jobs/<ชื่อ job>/run', {method: 'POST', headers: {'X-Orch-Request': '1'}}).then(r => r.status)` ต้องได้ `403`
+    - operator ยกเลิกงานที่ยัง Pending ได้ (เช่น pause คิวด้วย `orch pause --queue <คิว>` ก่อนสั่งรัน แล้วกด **ยกเลิกงาน**) สถานะในเครื่องต้องเป็น `Cancelled`
+      แล้ว `orch resume --queue <คิว>`
+    - **วิธีล็อกอิน (ตามที่ตัดสินใจไว้ใน req §8):** ลองล็อกอินด้วย Google และด้วยอีเมล Hotmail/Outlook ส่วนตัวผ่าน One-time PIN อย่างละครั้ง
+      ถ้าองค์กรใช้ Microsoft Entra ID ให้ลองด้วยบัญชีบริษัทหนึ่งครั้ง
+    - ทำจากมือถือที่ปิด Wi-Fi ของบริษัท (ใช้เน็ตมือถือ) เพื่อยืนยันว่าเข้าจากนอกเครือข่ายได้
+
+**ถ้ามีปัญหา:** ดู `C:\Orch\logs\web.log` (บันทึก method, path, status และอีเมล ไม่บันทึก token)
+- `401 not signed in: ...` ทุก request: ค่า `ORCH_WEB_AUD` หรือ `ORCH_WEB_TEAM` ไม่ตรงกับ application ในขั้น 5–6
+  (แก้ด้วย `setx /M` แล้ว `Stop-ScheduledTask 'Orch Web'; Start-ScheduledTask 'Orch Web'` เพื่อให้อ่านค่าใหม่)
+- `503 cannot fetch Cloudflare Access signing keys`: เครื่องออกอินเทอร์เน็ตไป `https://<team>/cdn-cgi/access/certs` ไม่ได้ (proxy/firewall)
+- หน้าเว็บไม่ขึ้นเลย: ดูว่า task **Orch Web** ทำงานอยู่ และ `cloudflared` service เป็น Running
+
+**ปิดหน้าเว็บ:** `Disable-ScheduledTask 'Orch Web'; Stop-ScheduledTask 'Orch Web'` (PowerShell แบบ Administrator) และปิด Tunnel หรือ Access application
+ใน Cloudflare engine และงานทั้งหมดทำงานต่อตามปกติ ส่วน `uninstall.bat` ลบ task **Orch Web** ให้ด้วย
+
+### 9.4 วิดีโอของงานที่ล้มเหลวและหน้าจอสด (คิว `ui`)
+
+> **Phase 2B ยังไม่ผ่าน UAT:** ลองกับ ffmpeg จริงบนเครื่อง dev แล้ว (B5) แต่ยังไม่ได้ลองบนเครื่องจริงและจากมือถือผ่าน Tunnel
+
+ตัวจับภาพ (`orch.py screen --queue ui`, task **Orch Screen (ui)**) รันใน session ของ user ที่ล็อกอินอยู่คู่กับ engine คิว `ui` โดยไม่ได้แก้ engine
+
+- **วิดีโอ:** อัดหน้าจอทุกครั้งที่คิวมีงานรัน ถ้างานจบเป็น **Failed** หรือ **Dead** จะเก็บไฟล์ไว้ที่ `C:\Orch\videos\run-<id>-<n>.mp4`
+  และ log ของ run จะมีบรรทัด `screen recording kept: ...` ถ้างานจบแบบอื่น (สำเร็จ ยกเลิก หรือกลับเป็น Pending) จะลบไฟล์ทิ้ง
+  วิดีโอที่เก่ากว่า 7 วันจะถูกลบเอง (เปลี่ยนจำนวนวันด้วย `ORCH_VIDEO_DAYS` ข้างล่าง)
+  ถ้าดิสก์ว่างน้อยกว่า 2,000 MB จะไม่อัด และ log ของ run จะมีบรรทัด `screen recording skipped`
+- **หน้าจอสด:** operator กด **ดูหน้าจอสด** บนหน้าเว็บ แล้วจะเห็นภาพหน้าจออัปเดตทุก 2 วินาทีขณะคิวมีงานรัน (ดูอย่างเดียว ควบคุมเครื่องไม่ได้)
+  เมื่อปิดภาพหรือซ่อนแท็บ เครื่องจะหยุดจับภาพภายในประมาณ 30 วินาที และถ้างานจบก่อนจะหยุดทันที
+- **ใครดูได้:** เฉพาะ operator ในโหมดล็อกอิน (§9.3) ส่วน viewer และหน้าเว็บแบบ `--no-auth` จะไม่เห็นทั้งสองอย่าง
+  การดูทุกครั้งถูกบันทึกใน `python orch.py web-user audit` (action `screen` และ `video`)
+
+**ติดตั้ง:**
+1. **ติดตั้ง ffmpeg** (Orch ไม่ได้แถม ffmpeg มาให้ เพราะ build ทั่วไปเป็น license GPL): ล็อกอินเป็น user ของ robot แล้วสั่ง `winget install Gyan.FFmpeg`
+   หรือดาวน์โหลด `ffmpeg.exe` มาเอง แล้วตั้ง path ให้ทั้งเครื่องด้วย `setx /M ORCH_FFMPEG C:\Tools\ffmpeg\bin\ffmpeg.exe` (cmd แบบ Administrator)
+2. ล็อกอินเป็น user ของ robot แล้วรัน **`setup-ui.bat -Screen`** (เท่ากับ `setup.bat -Queue ui -Trigger logon -Screen`)
+   setup จะลงทะเบียน engine คิว `ui` และ task **Orch Screen (ui)** ของ user นั้น แล้วตรวจว่าตัวจับภาพเริ่มทำงาน
+   ถ้าไม่พบ ffmpeg setup จะเตือน แต่ไม่หยุดการติดตั้ง
+3. (ถ้าต้องการ) เปลี่ยนจำนวนวันที่เก็บวิดีโอ: `setx /M ORCH_VIDEO_DAYS 14` แล้ว `Stop-ScheduledTask 'Orch Screen (ui)'; Start-ScheduledTask 'Orch Screen (ui)'`
+
+**ข้อจำกัด:**
+- ถ้าตัดการเชื่อมต่อหรือย่อหน้าต่าง Remote Desktop ภาพที่จับได้อาจเป็นสีดำ (UiPath แบบ Attended ก็ทำงานไม่ได้ในสภาพนี้เช่นกัน)
+- วิดีโออาจเริ่มช้ากว่างานประมาณ 1 วินาที และถ้าตัวจับภาพเริ่มใหม่ระหว่างงาน วิดีโอจะแบ่งเป็นหลายส่วน (`วิดีโอ 1`, `วิดีโอ 2`)
+- วิดีโอและภาพสดอาจมีข้อมูลลูกค้าหรือรหัสผ่านบนจอ ไฟล์อยู่บนเครื่องนี้เท่านั้น และ `tools\backup_db.py` จะไม่ backup โฟลเดอร์ `videos`
+  setup ตั้งสิทธิ์ของ `videos`, `screen`, `logs` (มีอีเมลของผู้ใช้เว็บ) และ `backup` (สำเนา `orch.db`) ให้ผู้ใช้ทั่วไปบนเครื่องเปิดอ่านไม่ได้
+  (เข้าได้เฉพาะ SYSTEM, Administrators และ user ของ robot) ถ้าตั้ง `tools\backup_db.py` ให้เก็บที่อื่น ต้องตั้งสิทธิ์โฟลเดอร์นั้นเอง
+  ถ้าติดตั้งเองโดยไม่ใช้ setup ต้องตั้งสิทธิ์นี้เอง
+
+**ถ้ามีปัญหา:** ดู `C:\Orch\logs\screen-ui.log` (ตัวจับภาพ เช่น `not started: ffmpeg not found`) และ `C:\Orch\logs\ffmpeg-ui.log` (error ของ ffmpeg)
+- หน้าเว็บขึ้นว่า "ตัวจับภาพของคิวนี้ไม่ทำงาน": task **Orch Screen (ui)** ไม่ได้รัน หรือ user ของ task ยังไม่ได้ล็อกอิน
+- ตัวจับภาพไม่ยอมเริ่มใน session 0: task ถูกตั้งเป็นแบบ boot/SYSTEM ให้ติดตั้งใหม่ด้วย `setup-ui.bat -Screen`
+
+**ปิดวิดีโอและหน้าจอสด:** `Disable-ScheduledTask 'Orch Screen (ui)'; Stop-ScheduledTask 'Orch Screen (ui)'` (ffmpeg หยุดตาม)
+engine และหน้าเว็บทำงานต่อตามปกติ ถ้าไม่ต้องการวิดีโอที่เก็บไว้แล้ว ลบโฟลเดอร์ `C:\Orch\videos` ได้ ส่วน `uninstall.bat` ลบ task นี้ให้ด้วย (แต่ไม่ลบวิดีโอ)
+
 ## 10. การตั้งค่าระบบ
 
 ### 10.1 ตำแหน่งฐานข้อมูล
@@ -451,6 +709,7 @@ python orch.py engine --queue default       :: หรือ orch_engine.bat defa
 ### 10.2 ไฟล์ log
 - log ของแต่ละ run เก็บใน DB ดูด้วย `logs RUN_ID` หรือใน GUI
 - log ของ engine อยู่ที่ `logs\engine-<คิว>.log` ข้างไฟล์ DB (หมุนไฟล์ทุก 5 MB เก็บย้อนหลัง 5 ไฟล์)
+- log ของหน้าเว็บอยู่ที่ `logs\web.log` และ log ของตัวจับภาพอยู่ที่ `logs\screen-<คิว>.log` + `logs\ffmpeg-<คิว>.log` (§9.4)
 
 ### 10.3 ความลับ (connection string) และตัวแปรแวดล้อม
 - ใช้ `--conn env:SALES_DB` แทนการใส่ connection string ตรง ๆ ระบบจะอ่านค่าตัวแปรตอนรันงาน
@@ -462,6 +721,8 @@ python orch.py engine --queue default       :: หรือ orch_engine.bat defa
   เพราะ engine อ่าน environment ตอนเริ่มเท่านั้น
 - ตัวแปรเฉพาะงานใส่ใน params `env` ได้ แต่ค่าจะถูกเก็บใน DB แบบข้อความธรรมดา
 - `query --json` แสดง params ทั้งหมด ควรจำกัดสิทธิ์การเข้าถึงโฟลเดอร์ Orch
+- ผู้ใช้ทุกคนที่ login เข้าเครื่องอ่าน `orch.db` ได้ (params ของ Job, output ของงาน, อีเมลใน `web_audit`) แม้หน้าเว็บจะซ่อน output จาก viewer
+  **ห้ามเก็บรหัสผ่านใน params ของ Job** ให้ใช้ `env:` และให้เฉพาะคนในทีม login เข้าเครื่อง Orch ได้
 - log ของงาน `http` ตัด query string และ `user:password@` ออกจาก URL แล้ว
 
 ### 10.4 ภาษาไทยและ encoding
@@ -541,30 +802,35 @@ orch create backup-copy --type command --command "robocopy C:\Orch\backup \\file
 ทำเมื่อ `orch.db` เสียหาย (เช่น GUI/CLI ขึ้น `database disk image is malformed`) หรือข้อมูลถูกลบไปโดยไม่ตั้งใจ
 ระหว่างที่ restore จะไม่มีงานรัน เปิด **PowerShell แบบ Administrator** แล้วทำตามลำดับ:
 
-1. ปิด task ของ**ทุกคิว**ก่อน เพื่อไม่ให้ trigger ที่ทำซ้ำทุก 5 นาทีเปิด engine ขึ้นมาระหว่างที่ restore:
+1. ปิด task ของ Orch **ทุกตัว** (engine ทุกคิว, `Orch Web` และ `Orch Screen (...)`) เพื่อไม่ให้ trigger ที่ทำซ้ำทุก 5 นาทีเปิดขึ้นมาระหว่างที่ restore
+   และปิดหน้าต่าง GUI ทุกหน้าต่าง:
    ```powershell
-   Get-ScheduledTask 'Orch Engine (*)' | Disable-ScheduledTask
+   Get-ScheduledTask 'Orch *' | Disable-ScheduledTask
    ```
-2. หยุด engine ทุกคิวแบบปลอดภัย (งานที่รันอยู่จะกลับไปเป็น `Pending`):
+2. หยุด engine ทุกคิวแบบปลอดภัย (งานที่รันอยู่จะกลับไปเป็น `Pending`) แล้วหยุดหน้าเว็บและตัวจับภาพ ซึ่งเปิด `orch.db` ค้างไว้เหมือนกัน:
    ```powershell
    orch stop-engine --queue default
    orch stop-engine --queue ui
+   Get-ScheduledTask 'Orch Web', 'Orch Screen (*)' -ErrorAction SilentlyContinue | Stop-ScheduledTask
    ```
    ต้องได้ `engine stopped` หรือ `no running engine` ของทุกคิว
-3. ย้ายไฟล์ DB ปัจจุบันออกไปเก็บไว้ (อย่าลบ เผื่อต้องใช้ตรวจสอบ) ต้องย้ายให้ครบทั้ง 3 ไฟล์ แล้ว copy ไฟล์ backup ที่ต้องการมาแทน:
+3. ย้ายไฟล์ DB ปัจจุบันออกไปเก็บไว้ (อย่าลบ เผื่อต้องใช้ตรวจสอบ) ต้องย้ายให้ครบทุกไฟล์ที่มี แล้ว copy ไฟล์ backup ที่ต้องการมาแทน:
    ```powershell
    cd C:\Orch
    mkdir broken-db
-   Move-Item orch.db, orch.db-wal, orch.db-shm broken-db\ -ErrorAction SilentlyContinue
+   Get-Item orch.db, orch.db-wal, orch.db-shm -ErrorAction SilentlyContinue | Move-Item -Destination broken-db\ -ErrorAction Stop
+   if (Test-Path orch.db) { throw 'orch.db ยังถูกเปิดอยู่: ดูว่าปิด task และ GUI ครบแล้ว' }
    Copy-Item backup\orch-20261025.db orch.db
    ```
-4. ตรวจไฟล์ที่ได้: `orch query` ต้องแสดงงานครบ
-5. เปิด task กลับ แล้วสั่งให้ engine เริ่มทันที:
+   ถ้าขึ้น error ว่าไฟล์ถูกใช้งานอยู่ (`being used by another process`) แปลว่ายังมีโปรแกรมเปิด DB อยู่ ห้ามข้ามขั้นนี้
+4. ตรวจไฟล์ที่ได้: `orch query` ต้องแสดงงานครบ (ถ้า backup มาจาก Orch รุ่นเก่า คำสั่งนี้จะอัปเดตโครงสร้าง DB ให้เอง)
+5. เปิด task กลับ แล้วสั่งให้ engine และหน้าเว็บเริ่มทันที:
    ```powershell
-   Get-ScheduledTask 'Orch Engine (*)' | Enable-ScheduledTask
+   Get-ScheduledTask 'Orch *' | Enable-ScheduledTask
    Start-ScheduledTask 'Orch Engine (default)'
+   Get-ScheduledTask 'Orch Web' -ErrorAction SilentlyContinue | Start-ScheduledTask
    ```
-   engine ของคิว `ui` จะเปิดเองภายใน 5 นาทีถ้า user ของ robot login อยู่ ตรวจว่าทุกคิวทำงานแล้วได้จากแถบบนของ GUI
+   engine ของคิว `ui` และตัวจับภาพจะเปิดเองภายใน 5 นาทีถ้า user ของ robot login อยู่ ตรวจว่าทุกคิวทำงานแล้วได้จากแถบบนของ GUI
 
 ผลของการ restore:
 - ประวัติการรันและการแก้ไขงานที่เกิด**หลังเวลาของ backup จะหายไป** ถ้าสร้างหรือแก้งานหลังจากนั้นต้องทำใหม่
@@ -677,15 +943,22 @@ end RUN_ID                              ยกเลิก run
 logs RUN_ID [--follow]                  ดู log
 enable NAME | disable NAME | delete NAME
 pause [--queue Q] | resume [--queue Q]
-prune [--days N]                        ล้างประวัติ (ค่าเริ่มต้น 30 วัน)
+prune [--days N]                        ล้างประวัติ (ค่าเริ่มต้น 30 วัน) และ audit ของเว็บที่เก่ากว่า ORCH_AUDIT_DAYS (ค่าเริ่มต้น 365 วัน)
 engine [--queue Q] [--poll 1.0]         รัน engine ของคิว
 stop-engine [--queue Q] [--wait SEC]    หยุด engine ของคิวอย่างปลอดภัย (งานที่รันอยู่กลับเป็น Pending)
 install-startup --queue Q --trigger boot|logon [--user U] [--apply]
+install-startup --web [--port 8765] [--apply]   ลงทะเบียน task 'Orch Web' (SYSTEM ตอนบูต)
+install-startup --screen --queue Q [--user U] [--apply]   ลงทะเบียน task 'Orch Screen (Q)' (ตอน logon, ต้องมี ffmpeg)
+screen --queue Q [--poll 1.0]           ตัวจับภาพของคิว: วิดีโอของงานที่ล้มเหลว + หน้าจอสด (ต้องรันใน session ที่ล็อกอิน)
+web-user list | operator EMAIL | viewer EMAIL | remove EMAIL   สิทธิ์ของผู้ใช้เว็บ (ไม่อยู่ในรายชื่อ = viewer)
+web-user audit [--limit N]              ดูว่าใครสั่งอะไรจากเว็บ
+web [--no-auth] [--port 8765] [--bind 127.0.0.1]   เปิดหน้าเว็บ (ต้องตั้ง ORCH_WEB_TEAM + ORCH_WEB_AUD หรือใส่ --no-auth = ดูอย่างเดียว)
 
 params : --command --file --args --cwd --conn --query --query-file --url --method
          --body --header K:V (ซ้ำได้) --expect --params JSON
 options: --queue --priority --timeout --retry --retry-delay --backoff --dedup allow|skip|coalesce
          --missed skip|run_once|run_all --after JOB --after-on success|failure|always --desc --disabled
+         --remote-run | --no-remote-run
 schedule: --cron EXPR --every INTERVAL --at 'YYYY-MM-DD HH:MM' --startup (ซ้ำได้)
 ```
 

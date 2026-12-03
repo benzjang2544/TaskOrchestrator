@@ -19,6 +19,7 @@
 | `orch_engine.bat [QUEUE]` | รัน engine ของคิวที่ระบุในหน้าต่างนี้ (Ctrl+C เพื่อหยุด) |
 | `orch.bat` | ตัวเรียก CLI ใช้ `orch query` แทน `python orch.py query` ได้ |
 | `setup.bat` / `setup.ps1` | **ติดตั้งหรืออัปเดตแบบดับเบิลคลิกครั้งเดียว** (ดูหัวข้อติดตั้ง) |
+| `update.bat` / `update.ps1` | อัปเดตเครื่องที่มี Orch อยู่แล้วทุกคิวในรอบเดียว: backup, รองานที่รันอยู่, รัน `setup.ps1` ทีละคิว แล้วตรวจผล (MANUAL §1.3) |
 | `uninstall.bat` / `uninstall.ps1` | ถอนการติดตั้ง (เก็บข้อมูลไว้) |
 | `package.bat` | สร้างไฟล์ zip สำหรับส่งไปติดตั้งเครื่องอื่น (`dist\Orch-<วันที่>.zip`) |
 | `tools/backup_db.py` | สคริปต์ backup `orch.db` สำหรับตั้งเป็นงานใน Orch (ดู MANUAL §10.6) |
@@ -185,6 +186,22 @@ python orch.py install-startup --queue ui --trigger logon --apply
   (เช่น `"C:\Program Files\Python312\python.exe" C:\jobs\x.py`) หรือใช้งานชนิด `python` ซึ่งใช้ interpreter ตัวเดียวกับ engine เสมอ
 - ยกเลิกด้วย `Unregister-ScheduledTask -TaskName 'Orch Engine (default)' -Confirm:$false`
 
+## หน้าเว็บ (Phase 2 กำลังพัฒนา ยังไม่ผ่าน UAT)
+
+`orch_web.py` เป็นหน้าเว็บสำหรับดูงานและให้ operator สั่งรันหรือยกเลิกงานจากมือถือหรือเบราว์เซอร์ โดยเรียกฟังก์ชันใน `orch.py` เท่านั้นแบบเดียวกับ GUI
+
+- `python orch.py web --no-auth` ดูได้อย่างเดียวที่ `http://127.0.0.1:8765/` บนเครื่องเดียวกัน
+- ใช้จากนอกเครื่อง: ผ่าน Cloudflare Tunnel + Cloudflare Access (Orch ตรวจ token ของ Access เอง) ตั้ง `setx /M ORCH_WEB_TEAM` / `ORCH_WEB_AUD`
+  แล้ว `setup.bat -Web` ซึ่งลงทะเบียน task `Orch Web` ขั้นตอนทีละขั้นอยู่ใน `docs/MANUAL.md` §9.3
+- สิทธิ์: `orch.py web-user operator EMAIL` สั่งรันและยกเลิกได้ คนอื่นที่ผ่าน Access เป็น viewer และสั่งรันได้เฉพาะ Job ที่เปิด `--remote-run`
+- ทุกคำสั่งจากเว็บบันทึกไว้ ดูด้วย `orch.py web-user audit`
+- ปิดหน้าเว็บ: `Disable-ScheduledTask 'Orch Web'; Stop-ScheduledTask 'Orch Web'` engine และงานไม่ได้รับผลกระทบ
+- วิดีโอของงานที่ล้มเหลวและหน้าจอสดของคิว `ui` (Phase 2B ยังไม่ได้ลองกับ ffmpeg จริง): ติดตั้ง ffmpeg เอง (`winget install Gyan.FFmpeg`)
+  แล้ว `setup-ui.bat -Screen` ซึ่งลงทะเบียน task `Orch Screen (ui)` ดูได้เฉพาะ operator บนหน้าเว็บ วิดีโอเก็บ 7 วัน (`ORCH_VIDEO_DAYS`)
+  ปิดด้วย `Disable-ScheduledTask 'Orch Screen (ui)'; Stop-ScheduledTask 'Orch Screen (ui)'` รายละเอียดอยู่ใน `docs/MANUAL.md` §9.4
+- ดูแลระบบหลังติดตั้ง (เจ้าของ, ตรวจสุขภาพ, backup, ปัญหาที่พบบ่อย, rollback): `docs/runbook.md` · ผลตรวจความปลอดภัย: `docs/security-check.md`
+- **แจ้งปัญหา:** ติดต่อเจ้าของระบบตามที่กรอกไว้ใน `docs/runbook.md` §1 ส่วน bug ของโค้ดแจ้งที่ GitHub Issues ของ repo นี้
+
 ## ข้อจำกัดที่รู้
 
 - **ไม่รองรับ DST**: เวลาทั้งหมดเก็บเป็นเวลาท้องถิ่นแบบ `YYYY-MM-DD HH:MM:SS` ไม่มี timezone (ประเทศไทยไม่มี DST)
@@ -209,6 +226,7 @@ set ORCH_STRESS=1 && python -m unittest discover -s tests -p "test_12_stress.py"
 test ของ engine เปิด `orch.py engine` เป็น subprocess จริง ใช้เวลาทั้งชุดประมาณ 1 นาที test ของ GUI จะถูกข้ามเมื่อไม่มีหน้าจอ
 stress test (SPEC §11) เปิด engine 3 คิวพร้อมกัน มีตัวอ่านแบบ GUI ทุก 0.2 วินาที และสั่ง CLI เขียนซ้ำ ๆ แล้วตรวจว่าไม่มี `database is locked`,
 ไม่มีงานในคิวเดียวกันรันซ้อนกัน และ output ไม่หาย (ตั้ง `ORCH_STRESS_SECONDS` เพื่อเปลี่ยนระยะเวลาได้)
+นอกจากนี้ยังมีหน้าเว็บ และคิว `ui` ที่มีตัวจับภาพ (ใช้ ffmpeg ปลอม) ทำงานพร้อมกัน จึงรันได้บน Windows เท่านั้น
 
 **ใช้งานบน Windows เท่านั้น:** Orch ใช้งานจริงและทดสอบบน Windows 10/11 เท่านั้น จึงไม่ทดสอบบน Linux (ผู้ใช้ตัดสินใจ 2026-10-26) โค้ดฝั่ง POSIX (`killpg`, `start_new_session`, SIGTERM) ยังมีอยู่แต่ไม่เคยรันจริง
 
@@ -268,10 +286,51 @@ stress test (SPEC §11) เปิด engine 3 คิวพร้อมกัน 
 - [x] **ยกเลิก**: `Unregister-ScheduledTask` แล้ว engine ไม่เปิดเองอีกหลังรีสตาร์ท
       — ผ่าน 2026-10-26 เครื่องพัฒนา
 
+### Phase 2B: วิดีโอและหน้าจอสด (B5 ใช้ ffmpeg จริง)
+
+ทำบนเครื่องที่ไม่มี Comodo โดยล็อกอินเป็น user ของ robot ซึ่งติดตั้ง ffmpeg แล้ว (`winget install Gyan.FFmpeg`) และตั้งหน้าเว็บตาม MANUAL §9.3 ไว้แล้ว
+
+- [x] **ติดตั้ง**: `setup-ui.bat -Screen` ต้องจบด้วย `ตัวจับภาพ : ทำงานอยู่` และ `logs\screen-ui.log` มี `screen helper for queue 'ui' started`
+      — ผ่าน 2026-11-29 TEST-PC (อัปเดตจาก Phase 1 ตาม MANUAL §1.3, ffmpeg 9.1 Gyan full build)
+- [x] **ไม่มี ffmpeg**: ตั้ง `ORCH_FFMPEG` ไปที่ไฟล์ที่ไม่มีอยู่ แล้ว `Start-ScheduledTask 'Orch Screen (ui)'` ต้องเห็น `not started: ORCH_FFMPEG ...` ใน `logs\screen-ui.log`
+      — ผ่าน 2026-11-29 TEST-PC (ตั้งเป็นตัวแปรของ user ของ robot แทน `/M`): log ขึ้น `not started: ORCH_FFMPEG 'C:\\nope\\ffmpeg.exe' is not a file`
+      task หยุดเอง ไม่มี `ffmpeg.exe` ค้าง engine `ui` ยังรันงานได้ตามปกติ (ไม่มีวิดีโอ) ลบตัวแปรแล้ว `Start-ScheduledTask` ตัวจับภาพกลับมาทำงาน
+- [x] **วิดีโอของงานที่ล้มเหลว**: งานคิว `ui` ที่จบด้วย exit code 1 (เช่น `python -c "import time,sys; time.sleep(20); sys.exit(1)"`) ต้องได้ไฟล์ `videos\run-<id>-1.mp4`
+      ที่เปิดด้วย Windows Media Player ได้ และเห็นหน้าจอตลอดช่วงที่งานรัน ส่วนงานที่สำเร็จต้องไม่มีไฟล์เหลือ
+      — ผ่านบางส่วน 2026-11-28 TEST-PC (ffmpeg 9.1): engine `ui` + `orch.py screen` ที่รันเองใน session ที่ล็อกอิน (ไม่ผ่าน task)
+      งานที่ Dead ได้ `run-1-1.mp4` เปิดได้ (ffprobe: h264 1920×1080, 8.2 วินาที) งานที่สำเร็จไม่มีไฟล์ ยังไม่ได้เปิดดูด้วยตา
+      — ผ่าน 2026-11-29 TEST-PC ผ่าน task `Orch Screen (ui)`: งานที่ Dead ได้ `run-107-1.mp4` (h264 1920×1080, 20.4 วินาที)
+      งานที่สำเร็จถูกลบ (`deleted recording ... (run Succeeded)`) ดูภาพที่วินาที 2, 10 และ 19 แล้วเห็นหน้าจอเปลี่ยนตามเวลา
+      และ decode ทั้งไฟล์ไม่มี error (ไม่ได้เปิดด้วย Windows Media Player)
+- [x] **ถูก kill กลางทาง**: ระหว่างงานยาวรันอยู่ `Stop-ScheduledTask 'Orch Screen (ui)'` ต้องไม่มี `ffmpeg.exe` ใน Task Manager ภายใน 5 วินาที
+      แล้ว `Start-ScheduledTask` อีกครั้ง เมื่องานจบเป็น Failed ต้องได้ทั้ง `run-<id>-1.mp4` (ไฟล์ที่ถูก kill ต้องยังเล่นได้) และ `run-<id>-2.mp4`
+      — ผ่านบางส่วน 2026-11-28 TEST-PC: ffmpeg ที่ถูก kill ตอน 5 วินาทีได้ไฟล์ที่เปิดได้ 4 วินาที (ffprobe) หลังแก้คำสั่งใน design §9.4
+      (คำสั่งเดิมได้ไฟล์ 36 bytes ที่เปิดไม่ได้) ยังไม่ได้ลองผ่าน `Stop-ScheduledTask`
+      — ผ่าน 2026-11-29 TEST-PC ผ่าน task: หลัง `Stop-ScheduledTask` ไม่มี `ffmpeg.exe` ภายใน 3 วินาที และ task กลับมาเองใน 140 วินาที
+      งานที่ Dead ได้ `run-109-1.mp4` (9 วินาที ส่วนที่ถูก kill) และ `run-109-2.mp4` (27 วินาที) decode ได้ทั้งคู่
+      ส่วนงานที่สำเร็จ ไฟล์ที่ค้างจากการ kill ถูกลบเมื่อตัวจับภาพกลับมา
+- [ ] **ดูวิดีโอจากมือถือ**: เปิดหน้าเว็บผ่าน Tunnel ด้วยอีเมล operator แล้วกด **วิดีโอ 1** ต้องเล่นได้และเลื่อนไปช่วงกลางได้ทั้งบน iPhone (Safari) และ Android (Chrome)
+- [ ] **หน้าจอสดจากมือถือ**: ระหว่างงานคิว `ui` รันอยู่ กด **ดูหน้าจอสด** ต้องเห็นภาพที่เปลี่ยนทุก 2 วินาที และ `orch.py web-user audit` มีแถว `screen` หนึ่งแถว
+      — 2026-11-29 TEST-PC ผ่านจาก Chrome บนเครื่อง (Access จำลอง): เห็นหน้าจอจริงของเครื่อง มีแถว `screen` หนึ่งแถวต่อการดูหนึ่งครั้ง ยังไม่ได้ลองจากมือถือผ่าน Tunnel
+- [x] **หยุดจับภาพเมื่อปิด**: ปิดภาพหรือปิดแท็บ แล้วภายใน 30 วินาทีต้องไม่มี `ffmpeg.exe` ตัวที่สองใน Task Manager และไฟล์ `screen\ui.jpg` ต้องหายไป
+      — ผ่าน 2026-11-29 TEST-PC ด้วย Chrome บนเครื่อง (หน้าเว็บของ Orch ที่ติดตั้งจริงกับ DB จริง ใช้ key ของ Access จำลอง): ปิดแผงตอน 14:59:41
+      ffmpeg ตัวที่สองหยุดและ `ui.jpg` หายตอน 15:00:11 ขณะงานยังรันอยู่ ffmpeg ที่อัดวิดีโอยังทำงานต่อ
+- [ ] **viewer**: อีเมลที่ไม่ได้เป็น operator ต้องไม่เห็นส่วน "หน้าจอสด" และปุ่มวิดีโอ
+      — 2026-11-29 TEST-PC (Access จำลอง): viewer ได้ 403 ทั้งวิดีโอ หน้าจอสด และสั่งรัน ไม่มี token หรือ token ปลอมได้ 401
+      operator สั่งรัน Job ที่ไม่ได้เปิด Remote run ถูกปฏิเสธและมีแถว `denied` ยังไม่ได้ดูหน้าจอของ viewer ผ่าน Cloudflare จริง
+- [ ] **ภาพเต็มขนาดและ CPU**: ภาพสดและวิดีโอบนจอ RDP ที่ความกว้างเป็นเลขคี่ (เช่น 1365 px) ต้องไม่ error ใน `logs\ffmpeg-ui.log`
+      และ CPU ของ ffmpeg ที่ 5 fps ต้องไม่ทำให้ robot ช้าลงจนเห็นได้ (ถ้าช้า ให้ลด `VIDEO_FPS` เป็น 2)
+      — วัดได้ 2026-11-28 TEST-PC (จอ 1920×1080): ffmpeg ใช้ CPU ประมาณ 17% ของ 1 core ยังไม่ได้วัดบนเครื่องที่รัน UiPath และยังไม่ได้ลองจอที่กว้างเป็นเลขคี่
+- [ ] **RDP ถูกย่อหรือตัด**: บันทึกว่าภาพที่ได้เป็นสีดำหรือไม่ (ข้อจำกัดที่รู้อยู่แล้ว ตาม MANUAL §9.4)
+
 ## สถานะ
 
-Phase 1 ปิดแล้วเมื่อ 2026-10-26 และใช้งานจริงบน Windows แล้ว ข้อที่ยังไม่ได้ทำและเรื่องที่เลื่อนไป Phase 2
-อยู่ใน [docs/TECHNICAL.md §20](docs/TECHNICAL.md#20-เลื่อนไป-phase-2)
+- **Phase 1** ปิดแล้วเมื่อ 2026-10-26 และใช้งานจริงบน Windows แล้ว ข้อที่ยังไม่ได้ทำและเรื่องที่เลื่อนไป Phase 2
+  อยู่ใน [docs/TECHNICAL.md §20](docs/TECHNICAL.md#20-เลื่อนไป-phase-2)
+- **Phase 2** (สั่งงานผ่านเว็บ) เขียนโค้ดเสร็จแล้วเมื่อ 2026-11-28 ทั้ง 2A (เว็บ: ดูสถานะ, สั่งรัน, ยกเลิก ผ่าน Cloudflare Access)
+  และ 2B (วิดีโอของงานที่ล้มเหลวและหน้าจอสดของคิว `ui`) test ทั้งชุดผ่าน (241 test, skip 1) และ `ORCH_STRESS=1` ผ่าน
+  ยังเหลือ: ติดตั้งบนเครื่องจริง, UAT ผ่าน Tunnel จากมือถือ, checklist ด้านบนที่ยังไม่ติ๊ก และ GATE B
+  ดู [docs/design.md](docs/design.md), [docs/runbook.md](docs/runbook.md) และ [docs/security-check.md](docs/security-check.md)
 
 ## License
 
