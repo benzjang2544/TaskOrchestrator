@@ -769,8 +769,10 @@ tr:last-child td { border-bottom: 0; }
 .log .t { color: #7d9399; } .log .WARN { color: #f0b25a; } .log .INFO { color: #8fd3cf; } .log .ERROR { color: #ff8a80; }
 .screen { border-radius: 8px; overflow: hidden; border: 1px solid var(--line); background: #0f1a1d; min-height: 120px; display: grid; place-items: center; }
 .screen img, .screen video { display: block; width: 100%; height: auto; }
-.screen:fullscreen { border: 0; border-radius: 0; background: #000; }
-.screen:fullscreen img, .screen:fullscreen video { width: 100%; height: 100%; object-fit: contain; }
+.viewer:fullscreen { background: #000; display: flex; flex-direction: column; padding: 8px; color: #d7e3e6; }
+.viewer:fullscreen .screen { flex: 1; min-height: 0; border: 0; border-radius: 0; background: #000; }
+.viewer:fullscreen .screen img, .viewer:fullscreen .screen video { width: 100%; height: 100%; object-fit: contain; }
+.viewer:fullscreen .screen-bar { color: #d7e3e6; }
 .screen .waiting { color: #98a9b0; padding: 24px; font-size: 14px; text-align: center; }
 .screen-bar { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); padding-top: 8px; flex-wrap: wrap; }
 .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dead); animation: pulse 1.2s infinite; }
@@ -1133,12 +1135,18 @@ function updateDrawer(rebuildPanel) {
     onclick: () => setTab(k) }, label, n ? h("span", { class: "badge num" }, n) : null)));
   if (rebuildPanel) buildPanel();
 }
-// Full screen of the box around the live image or the video (Esc or the button again leaves it).
-function fullBtn(boxId) {
-  return h("button", { class: "btn", type: "button", hidden: !document.fullscreenEnabled, onclick: () => {
+// Full screen of the viewer (the image or video together with its bar, so this button, the pause button and the
+// "ภาพเมื่อ" time stay on screen). Esc or this button leaves it. Hidden where the browser has no Fullscreen API (iPhone).
+function fullBtn() {
+  return h("button", { class: "btn", type: "button", id: "full-toggle", hidden: !document.fullscreenEnabled, onclick: () => {
     if (document.fullscreenElement) document.exitFullscreen();
-    else { const b = $(boxId); if (b) b.requestFullscreen().catch(() => {}); } } }, icon("expand"), "เต็มจอ");
+    else { const v = $("viewer"); if (v) v.requestFullscreen().catch(() => toast("เปิดเต็มจอไม่ได้ในเบราว์เซอร์นี้", true)); } } },
+    icon("expand"), document.fullscreenElement ? "ออกจากเต็มจอ" : "เต็มจอ");
 }
+document.addEventListener("fullscreenchange", () => {
+  const b = $("full-toggle");
+  if (b) fill(b, icon("expand"), document.fullscreenElement ? "ออกจากเต็มจอ" : "เต็มจอ");
+});
 function setTab(k) { S.tab = k; S.livePaused = false; stopLive(); updateDrawer(true); }
 function buildPanel() {
   const r = S.selRun;
@@ -1147,16 +1155,18 @@ function buildPanel() {
     h("p", { class: "note", id: "log-note", hidden: true }, "ซ่อน output ของงาน (สิ่งที่งานพิมพ์ออกมา อาจมีข้อมูลลูกค้า) ดูได้เฉพาะ operator · บรรทัดของ Orch เช่นเริ่ม จบ และสาเหตุยังแสดงครบ"),
     h("div", { class: "log", id: "log", role: "log", "aria-label": "log ของ run" }));
   else if (S.tab === "screen") panel = h("div", {},
+    h("div", { class: "viewer", id: "viewer" },
     h("div", { class: "screen", id: "live-box" }, h("div", { class: "waiting", id: "live-wait" }, "กำลังขอภาพ...")),
     h("div", { class: "screen-bar" }, h("span", { class: "live-dot", id: "live-dot" }), h("span", { id: "live-status" }), h("span", { class: "spacer" }),
-      h("button", { class: "btn", type: "button", id: "live-toggle", onclick: () => { S.livePaused = !S.livePaused; syncLive(); } }), fullBtn("live-box")),
+      h("button", { class: "btn", type: "button", id: "live-toggle", onclick: () => { S.livePaused = !S.livePaused; syncLive(); } }), fullBtn())),
     h("p", { class: "note" }, "ภาพอัปเดตทุก 2 วินาที และหยุดเองเมื่อซ่อนแท็บหรือปิดแผงนี้ (เครื่องหยุดจับภาพภายใน 30 วินาที) · การดูถูกบันทึก"));
   else panel = h("div", { class: "stack" },
     h("div", { class: "parts", role: "group", "aria-label": "ส่วนของวิดีโอ" }, r.videos.map((n, i) => h("button", { class: "chip", type: "button", "aria-pressed": String(i === 0),
       onclick: (ev) => { for (const b of ev.currentTarget.parentNode.children) b.setAttribute("aria-pressed", String(b === ev.currentTarget));
                         $("video").src = `/api/runs/${r.id}/video?n=${n}`; } }, "ส่วนที่ " + n))),
-    h("div", { class: "screen", id: "video-box" }, h("video", { id: "video", controls: true, playsinline: true, preload: "none", src: `/api/runs/${r.id}/video?n=${r.videos[0]}` })),
-    h("div", { class: "screen-bar" }, h("span", { class: "spacer" }), fullBtn("video-box")),
+    h("div", { class: "viewer", id: "viewer" },
+    h("div", { class: "screen" }, h("video", { id: "video", controls: true, playsinline: true, preload: "none", src: `/api/runs/${r.id}/video?n=${r.videos[0]}` })),
+    h("div", { class: "screen-bar", hidden: !document.fullscreenEnabled }, h("span", { class: "spacer" }), fullBtn())),
     h("p", { class: "note" }, "วิดีโอหน้าจอของ run นี้ เก็บไว้เฉพาะงานที่ล้มเหลว และลบเองเมื่อครบอายุ"));
   fill($("drawer-panel"), panel);
   if (S.tab === "log") { S.logAfter = 0; S.logLines = 0; pollLog(); }
@@ -1321,7 +1331,7 @@ function render() {
   if (S.sel != null) updateDrawer();
 }
 
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.sel != null && !$("dialog-root").childNodes.length) closeRun(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !document.fullscreenElement && S.sel != null && !$("dialog-root").childNodes.length) closeRun(); });
 document.addEventListener("visibilitychange", schedule);
 window.addEventListener("hashchange", () => { fromHash(); closeRun(true); render(); });
 document.addEventListener("DOMContentLoaded", () => { $("site").addEventListener("change", goSite); fromHash(); render(); schedule(); setInterval(renderChrome, 1000); });
