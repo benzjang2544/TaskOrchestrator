@@ -328,7 +328,10 @@ python orch.py create rpa-sort --type command --queue ui --timeout 600 --retry 0
 > พอ Orch kill งาน robot จึงยังทำงานต่อจนจบ Orch แสดง Cancelled หรือ Failed แต่ไม่รู้ผลจริงของ robot
 > - ถ้าจะหยุด robot จริง ให้หยุดจาก UiPath Assistant ด้วย
 > - ตั้ง `--timeout` ให้เผื่อเวลามาก ๆ (เช่น 5–10 เท่าของเวลาปกติ) ถ้าหมดเวลาแล้ว robot ยังไม่จบ
->   งานถัดไปในคิวจะเริ่มซ้อนกับ robot ตัวเดิม
+>   งานถัดไปในคิวจะเริ่มซ้อนกับ robot ตัวเดิม และ `UiRobot.exe` จะล้มด้วย `ForegroundJobAlreadyRunning`
+>   จนกว่า robot ตัวเดิมจะจบ ถ้าจะตั้ง timeout ให้ทุกงานในคิวพร้อมกัน ให้ดับเบิลคลิก `set_timeout.bat`
+>   (ตั้งทุกงานในคิว `ui` เป็น 18000 วินาที = 5 ชม.) หรือสั่ง `set_timeout.bat <วินาที> <คิว|all>`
+>   ถ้ามีงานที่กำลัง Running อยู่ งานนั้นยังใช้ค่าเดิม ค่าใหม่จะเริ่มใช้ตั้งแต่รอบถัดไป
 > - ถ้า retry ทำงานหลัง timeout robot อาจถูกรันซ้อนกันสองรอบ ถ้า process รันซ้ำแล้วเกิดความเสียหายได้ ให้ตั้ง `--retry 0`
 
 > **Source ในหน้า Jobs ของ UiPath Orchestrator และเรื่อง license**

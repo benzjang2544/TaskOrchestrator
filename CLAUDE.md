@@ -25,6 +25,7 @@ python orch.py install-startup --queue default --trigger boot   # prints the Reg
 setup.bat [-InstallDir C:\Orch] [-Queue Q -Trigger boot|logon] [-User U]   # one-click install/update (UAC); uninstall.bat keeps data
 setup-ui.bat                                          # = setup.bat -Queue ui -Trigger logon (task for the signed-in user)
 update.bat [-TestJob NAME] [-NoWait] [-Yes] [-Web]    # existing machine: backup, then setup.ps1 for every installed queue, then check
+set_timeout.bat [SECONDS] [QUEUE|all]                 # tools\set_timeout.py: timeout of every job in a queue (default 18000, ui)
 package.bat                                           # dist\Orch-<date>.zip of the committed files (git archive)
 python -m unittest discover -s tests -p "test_*.py"   # all tests (run from repo root)
 cd tests && python -m unittest test_06_finalize       # one module
